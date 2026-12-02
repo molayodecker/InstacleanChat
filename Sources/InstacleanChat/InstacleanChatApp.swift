@@ -1,0 +1,366 @@
+import AppKit
+import SwiftUI
+
+@main
+struct InstacleanChatApp: App {
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        if let url = Bundle.module.url(forResource: "InstacleanLogo", withExtension: "png"),
+           let image = NSImage(contentsOf: url) {
+            let icon = NSImage(size: NSSize(width: 256, height: 256))
+            icon.lockFocus()
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 256, height: 256), xRadius: 56, yRadius: 56).fill()
+            image.draw(in: NSRect(x: 28, y: 28, width: 200, height: 200))
+            icon.unlockFocus()
+            NSApplication.shared.applicationIconImage = icon
+        }
+        NSApplication.shared.activate()
+        _ = GoogleSignIn.shared
+    }
+
+    var body: some Scene {
+        Window("Instaclean Chat", id: "inbox") {
+            InboxRoot()
+                .frame(minWidth: 1100, minHeight: 700)
+                .onOpenURL { GoogleSignIn.shared.handle($0) }
+        }
+        .defaultSize(width: 1440, height: 900)
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+    }
+}
+
+struct InboxRoot: View {
+    @StateObject private var store = InboxStore()
+    @State private var search = ""
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        ZStack {
+            Group {
+                if store.connected {
+                    inbox
+                } else {
+                    SignInScreen(store: store)
+                }
+            }
+            .preferredColorScheme(.light)
+            if store.showTemplates {
+                ModalScrim { store.showTemplates = false }
+                FollowUpCard(store: store)
+            }
+            if store.showBooking {
+                ModalScrim { store.showBooking = false }
+                BookingOfferCard(store: store)
+            }
+        }
+        .background(Theme.canvas)
+        .alert("Instaclean Chat", isPresented: Binding(
+            get: { store.error != nil },
+            set: { if !$0 { store.error = nil } }
+        )) {
+            Button("OK", role: .cancel) { store.error = nil }
+        } message: {
+            Text(store.error ?? "")
+        }
+    }
+
+    private var inbox: some View {
+        let visible = visibleThreads
+        return VStack(spacing: 0) {
+            titleBar
+            Divider().overlay(Theme.border)
+            HStack(spacing: 0) {
+                Group {
+                    if store.listCollapsed {
+                        QueueStrip(threads: visible, store: store)
+                    } else {
+                        TriageList(threads: visible, search: search, store: store)
+                    }
+                }
+                .frame(width: store.listCollapsed ? 76 : 340)
+                Divider().overlay(Theme.border)
+                detail(visible)
+                if store.showInspector {
+                    Divider().overlay(Theme.border)
+                    InspectorPanel(store: store)
+                        .frame(width: 290)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+        }
+        .animation(.snappy, value: store.listCollapsed)
+        .animation(.snappy, value: store.showInspector)
+        .background {
+            shortcut("k") { searchFocused = true }
+            shortcut("n") { store.presentTemplates() }
+            shortcut("b") { store.presentBooking() }
+            shortcut("i") { store.showInspector.toggle() }
+            Button("Toggle list") {
+                withAnimation(.snappy) { store.listCollapsed.toggle() }
+            }
+            .keyboardShortcut("s", modifiers: [.command, .control])
+            .opacity(0.01)
+            .frame(width: 0, height: 0)
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                if !Task.isCancelled { await store.refresh() }
+            }
+        }
+        .onChange(of: store.selection) { _, _ in
+            Task { await store.refresh() }
+        }
+    }
+
+    private var titleBar: some View {
+        ZStack {
+            HStack(spacing: 14) {
+                HStack(spacing: 8) {
+                    MarkTile(side: 26, corner: 6)
+                    Text("Instaclean")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                }
+                .padding(.leading, 68)
+                senderPill
+                Spacer(minLength: 12)
+                HStack(spacing: 8) {
+                    if store.busy { ProgressView().controlSize(.small) }
+                    Button { store.presentTemplates() } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .buttonStyle(IconButtonStyle(side: 32))
+                    .help("New conversation (⌘N)")
+                    accountMenu
+                }
+            }
+            searchField
+                .frame(maxWidth: 320)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 52)
+        .background(WindowDragArea())
+        .background(Theme.canvas)
+    }
+
+    private var senderPill: some View {
+        Menu {
+            ForEach(store.whatsAppLines) { line in
+                Button {
+                    store.selectLine(line.phone)
+                } label: {
+                    if store.businessLine == line.phone {
+                        Label("\(line.name)  ·  \(line.phone)", systemImage: "checkmark")
+                    } else {
+                        Text("\(line.name)  ·  \(line.phone)")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Circle().fill(Theme.online).frame(width: 7, height: 7)
+                Text(store.senderLine)
+                    .font(AppFont.meta)
+                    .foregroundStyle(Theme.inkMuted)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.inkFaint)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(.white, in: Capsule())
+            .overlay(Capsule().stroke(Theme.border, lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Switch WhatsApp number. Connected to \(InboxAPI.resolvedBaseURL.host ?? "Mithril")")
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Theme.inkFaint)
+            TextField("Search customers, phone, booking #", text: $search)
+                .textFieldStyle(.plain)
+                .font(AppFont.control)
+                .focused($searchFocused)
+            Text("⌘K")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.inkFaint)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(Theme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var accountMenu: some View {
+        Menu {
+            Button(store.staffName) {}
+                .disabled(true)
+            Divider()
+            Button("Sign out") {
+                Task {
+                    await store.signOut()
+                    search = ""
+                }
+            }
+        } label: {
+            AvatarBubble(initials: store.staffInitials, avatar: 0, size: 30)
+        }
+        .menuStyle(.borderlessButton)
+        .frame(width: 36)
+        .help(store.staffName)
+    }
+
+    @ViewBuilder
+    private func detail(_ visible: [Thread]) -> some View {
+        if let thread = visible.first(where: { $0.id == store.selection }) {
+            ConversationPane(thread: thread, store: store)
+        } else if store.threads.isEmpty {
+            CaughtUp(store: store)
+        } else if visible.isEmpty {
+            ContentUnavailableView(
+                search.isEmpty ? "No conversations here." : "No matching conversations",
+                systemImage: search.isEmpty ? "tray" : "magnifyingglass"
+            )
+        } else {
+            ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
+        }
+    }
+
+    private var visibleThreads: [Thread] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.threads.filter { thread in
+            guard matches(thread, filter: store.filter, staffName: store.staffName) else { return false }
+            guard !query.isEmpty else { return true }
+            return thread.name.localizedCaseInsensitiveContains(query)
+                || thread.phone.contains(query)
+                || thread.preview.localizedCaseInsensitiveContains(query)
+                || thread.tags.contains { $0.title.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private func shortcut(_ key: KeyEquivalent, action: @escaping () -> Void) -> some View {
+        Button(action: action) { EmptyView() }
+            .keyboardShortcut(key, modifiers: .command)
+            .opacity(0.01)
+            .frame(width: 0, height: 0)
+    }
+}
+
+struct SignInScreen: View {
+    @ObservedObject var store: InboxStore
+    @State private var login = ""
+    @State private var password = ""
+    @State private var openingGoogle = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                HStack(spacing: 8) {
+                    MarkTile(side: 26, corner: 6)
+                    Text("Instaclean")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                }
+                .padding(.leading, 68)
+                Spacer()
+            }
+            .frame(height: 52)
+            .background(WindowDragArea())
+            Spacer()
+            VStack(alignment: .leading, spacing: 16) {
+                MarkTile(side: 64, corner: 16)
+                Text("Instaclean Chat")
+                    .font(.system(size: 28, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                Text("Sign in with your Instaclean staff account.")
+                    .font(AppFont.body)
+                    .foregroundStyle(Theme.inkMuted)
+                Text(InboxAPI.resolvedBaseURL.absoluteString)
+                    .font(AppFont.meta)
+                    .foregroundStyle(Theme.inkFaint)
+                TextField("Staff email or phone", text: $login)
+                    .textFieldStyle(.roundedBorder)
+                    .textContentType(.username)
+                SecureField("Password", text: $password)
+                    .textFieldStyle(.roundedBorder)
+                    .textContentType(.password)
+                    .onSubmit(submit)
+                HStack(spacing: 8) {
+                    Button("Sign in", action: submit)
+                        .buttonStyle(InkButtonStyle())
+                        .disabled(login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || password.isEmpty || store.busy)
+                    if store.busy { ProgressView().controlSize(.small) }
+                }
+                Button(action: continueWithGoogle) {
+                    HStack(spacing: 8) {
+                        if openingGoogle { ProgressView().controlSize(.small) }
+                        Text(openingGoogle ? "Cancel" : "Continue with Google")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Theme.borderStrong, lineWidth: 1)
+                )
+                .disabled(store.busy)
+                if openingGoogle {
+                    Text("Google is open in your browser.")
+                        .font(AppFont.meta)
+                        .foregroundStyle(Theme.inkMuted)
+                }
+            }
+            .frame(width: 340)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvas)
+    }
+
+    private func submit() {
+        let username = login.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !username.isEmpty, !password.isEmpty, !store.busy else { return }
+        let secret = password
+        password = ""
+        Task { await store.signIn(login: username, password: secret) }
+    }
+
+    private func continueWithGoogle() {
+        guard !store.busy else { return }
+        if openingGoogle {
+            GoogleSignIn.shared.cancel()
+            return
+        }
+        openingGoogle = true
+        Task {
+            defer { openingGoogle = false }
+            do {
+                let token = try await GoogleSignIn.shared.idToken()
+                await store.signInWithGoogle(idToken: token)
+            } catch GoogleSignInError.cancelled {
+                return
+            } catch {
+                store.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct ModalScrim: View {
+    var dismiss: () -> Void
+
+    var body: some View {
+        Theme.ink.opacity(0.28)
+            .ignoresSafeArea()
+            .onTapGesture(perform: dismiss)
+    }
+}
