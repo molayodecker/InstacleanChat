@@ -1,5 +1,19 @@
 import SwiftUI
 
+enum InboxChannel: String, CaseIterable, Identifiable {
+    case whatsapp = "WhatsApp"
+    case messenger = "Messenger"
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .whatsapp: return "phone.fill"
+        case .messenger: return "bubble.left.fill"
+        }
+    }
+}
+
 enum ThreadFilter: String, CaseIterable, Identifiable {
     case all = "All chats"
     case mine = "Mine"
@@ -58,6 +72,10 @@ struct Thread: Identifiable {
     var channel: String = "whatsapp"
     var id: String { channel == "messenger" ? "messenger:\(phone)" : phone }
     var isMessenger: Bool { channel == "messenger" }
+
+    func belongs(to inbox: InboxChannel) -> Bool {
+        inbox == .messenger ? isMessenger : !isMessenger
+    }
 
     var windowClosed: Bool {
         guard let lastInbound else { return group == .windowClosed }

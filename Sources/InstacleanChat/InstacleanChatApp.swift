@@ -5,8 +5,8 @@ import SwiftUI
 struct InstacleanChatApp: App {
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
-        if let url = Bundle.module.url(forResource: "InstacleanLogo", withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
+        let image = InstacleanMark.image
+        if image.isValid, image.size.width > 1 {
             let icon = NSImage(size: NSSize(width: 256, height: 256))
             icon.lockFocus()
             NSColor.white.setFill()
@@ -127,7 +127,10 @@ struct InboxRoot: View {
                         .foregroundStyle(Theme.ink)
                 }
                 .padding(.leading, 68)
-                senderPill
+                channelSwitcher
+                if store.channel == .whatsapp {
+                    senderPill
+                }
                 Spacer(minLength: 12)
                 HStack(spacing: 8) {
                     if store.busy { ProgressView().controlSize(.small) }
@@ -146,6 +149,26 @@ struct InboxRoot: View {
         .frame(height: 52)
         .background(WindowDragArea())
         .background(Theme.canvas)
+    }
+
+    private var channelSwitcher: some View {
+        HStack(spacing: 6) {
+            ForEach(InboxChannel.allCases) { channel in
+                Button {
+                    store.selectChannel(channel)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: channel.symbol)
+                            .font(.system(size: 10, weight: .bold))
+                        Text(channel.rawValue)
+                        Text("\(store.threads.filter { $0.belongs(to: channel) }.count)")
+                            .foregroundStyle(store.channel == channel ? Color.white.opacity(0.75) : Theme.inkFaint)
+                    }
+                }
+                .buttonStyle(PillButtonStyle(selected: store.channel == channel))
+                .help("Show \(channel.rawValue) chats")
+            }
+        }
     }
 
     private var senderPill: some View {
@@ -250,7 +273,9 @@ struct InboxRoot: View {
             }
         } else if visible.isEmpty {
             ContentUnavailableView(
-                search.isEmpty ? "No conversations here." : "No matching conversations",
+                search.isEmpty
+                    ? (store.channel == .messenger ? (store.messengerNote ?? "No Messenger chats yet.") : "No \(store.channel.rawValue) chats yet.")
+                    : "No matching conversations",
                 systemImage: search.isEmpty ? "tray" : "magnifyingglass"
             )
         } else {
@@ -261,6 +286,7 @@ struct InboxRoot: View {
     private var visibleThreads: [Thread] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return store.threads.filter { thread in
+            guard thread.belongs(to: store.channel) else { return false }
             guard matches(thread, filter: store.filter, staffName: store.staffName) else { return false }
             guard !query.isEmpty else { return true }
             return thread.name.localizedCaseInsensitiveContains(query)

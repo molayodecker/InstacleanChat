@@ -107,12 +107,15 @@ struct TriageList: View {
     private var emptyTitle: String {
         if store.busy { return "Loading chats…" }
         if !search.isEmpty { return "No matching conversations" }
+        if store.channel == .messenger { return store.messengerNote ?? "No Messenger chats yet." }
         if store.businessLine != nil { return "No chats on this number." }
         return "No conversations here."
     }
 
     private func count(for filter: ThreadFilter) -> Int {
-        store.threads.filter { matches($0, filter: filter, staffName: store.staffName) }.count
+        store.threads.filter { thread in
+            thread.belongs(to: store.channel) && matches(thread, filter: filter, staffName: store.staffName)
+        }.count
     }
 }
 
@@ -233,6 +236,19 @@ struct QueueStrip: View {
             .buttonStyle(.plain)
             .help("Show list (⌃⌘S)")
             .padding(.top, 12)
+            ForEach(InboxChannel.allCases) { channel in
+                Button {
+                    store.selectChannel(channel)
+                } label: {
+                    Image(systemName: channel.symbol)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(store.channel == channel ? Theme.brandYellow : .white)
+                        .frame(width: 36, height: 32)
+                        .background(Theme.stripButton, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(channel.rawValue)
+            }
             Text("QUEUE")
                 .font(.system(size: 10, weight: .semibold))
                 .tracking(0.8)

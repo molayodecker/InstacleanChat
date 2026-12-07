@@ -20,6 +20,7 @@ final class InboxStore: ObservableObject {
     @Published var drafts: [String: String] = [:]
     @Published var listCollapsed = false
     @Published var filter: ThreadFilter = .all
+    @Published var channel: InboxChannel = .whatsapp
     @Published var showTemplates = false
     @Published var showBooking = false
     @Published var showInspector = false
@@ -31,6 +32,7 @@ final class InboxStore: ObservableObject {
     @Published private(set) var businessLine: String?
     @Published private(set) var whatsAppLines: [WhatsAppLine] = []
     @Published private(set) var serverURL = InboxAPI.resolvedBaseURL
+    @Published private(set) var messengerNote: String?
     private var linePinned = false
     private var inboxGeneration = 0
 
@@ -50,6 +52,14 @@ final class InboxStore: ObservableObject {
     }
 
     var phoneLineAvailable: Bool { whatsAppLines.contains(where: \.onPhone) }
+
+    func selectChannel(_ channel: InboxChannel) {
+        guard self.channel != channel else { return }
+        self.channel = channel
+        let visible = threads.filter { $0.belongs(to: channel) }
+        if let selection, visible.contains(where: { $0.id == selection }) { return }
+        selection = visible.max { $0.lastAt < $1.lastAt }?.id
+    }
 
     func selectLine(_ phone: String) {
         guard whatsAppLines.contains(where: { $0.phone == phone }), businessLine != phone else { return }
@@ -500,7 +510,16 @@ final class InboxStore: ObservableObject {
         let rows: [Conversation]
         do {
             rows = try await api.messengerThreads(session)
+            messengerNote = nil
+        } catch let error as InboxError {
+            if case .response(404, _) = error {
+                messengerNote = "Messenger is not on this server yet."
+            } else {
+                messengerNote = error.localizedDescription
+            }
+            return
         } catch {
+            messengerNote = error.localizedDescription
             return
         }
         let previous = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })

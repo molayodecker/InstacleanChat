@@ -66,10 +66,21 @@ enum AppFont {
 
 struct InstacleanMark: View {
     var body: some View {
-        Image("InstacleanLogo", bundle: .module)
+        Image(nsImage: Self.image)
             .resizable()
             .scaledToFit()
             .accessibilityLabel("Instaclean")
+    }
+
+    static var image: NSImage {
+        let urls = [
+            Bundle.module.url(forResource: "InstacleanLogo", withExtension: "png"),
+            Bundle.main.url(forResource: "InstacleanLogo", withExtension: "png")
+        ]
+        for case let url? in urls {
+            if let image = NSImage(contentsOf: url), image.isValid { return image }
+        }
+        return NSImage(size: NSSize(width: 1, height: 1))
     }
 }
 
