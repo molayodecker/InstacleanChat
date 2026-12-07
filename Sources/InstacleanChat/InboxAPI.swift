@@ -1,17 +1,17 @@
 import Foundation
+import os
 
 struct WhatsAppLine: Identifiable, Equatable {
     let name: String
     let phone: String
+    var channel: String = "twilio"
     var id: String { phone }
+    var onPhone: Bool { channel == "coexistence" }
 }
 
 enum TwilioWhatsApp {
     static func lines() async throws -> [WhatsAppLine] {
-        let environment = ProcessInfo.processInfo.environment
-        let sid = environment["TWILIO_ACCOUNT_SID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let token = environment["TWILIO_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !sid.isEmpty, !token.isEmpty else { throw InboxError.response(0, "twilio_not_configured") }
+        let (sid, token) = try credentials()
 
         var components = URLComponents(string: "https://messaging.twilio.com/v2/Channels/Senders")!
         components.queryItems = [
@@ -51,18 +51,183 @@ enum TwilioWhatsApp {
             .map(\.0)
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
+
+    struct Thread: Sendable {
+        var conversation: Conversation
+        var messages: [Message]
+        var lastDirection: String
+        var lastInbound: Date?
+    }
+
+    /// Recent WhatsApp traffic for one Twilio sender. Inbound and outbound are separate Twilio queries.
+    static func inbox(for line: String) async throws -> [Thread] {
+        let (sid, token) = try credentials()
+        let address = line.hasPrefix("whatsapp:") ? String(line.dropFirst("whatsapp:".count)) : line
+        async let inbound = listMessages(account: sid, token: token, field: "To", address: address)
+        async let outbound = listMessages(account: sid, token: token, field: "From", address: address)
+        return threads(from: try await inbound + outbound, line: address)
+    }
+
+    static func threads(from rows: [[String: Any]], line: String) -> [Thread] {
+        let lineDigits = line.filter(\.isNumber)
+        var grouped: [String: [Message]] = [:]
+        for row in rows {
+            guard let customer = customerPhone(in: row, lineDigits: lineDigits),
+                  let message = message(from: row, line: line) else { continue }
+            grouped[customer, default: []].append(message)
+        }
+        return grouped.map { phone, messages in
+            let ordered = messages.sorted { $0.createdAt < $1.createdAt }.suffix(500)
+            let history = Array(ordered)
+            let latest = history.last
+            let direction = latest?.direction ?? "inbound"
+            return Thread(
+                conversation: Conversation(
+                    phoneE164: phone,
+                    displayLabel: phone,
+                    preview: String((latest?.body ?? "").prefix(120)),
+                    lastAt: latest?.createdAt ?? .distantPast,
+                    userId: nil
+                ),
+                messages: history,
+                lastDirection: direction,
+                lastInbound: history.last { $0.direction == "inbound" }?.createdAt
+            )
+        }
+        .sorted { $0.conversation.lastAt > $1.conversation.lastAt }
+        .prefix(200)
+        .map { $0 }
+    }
+
+    private static func credentials() throws -> (sid: String, token: String) {
+        let environment = ProcessInfo.processInfo.environment
+        let sid = environment["TWILIO_ACCOUNT_SID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let token = environment["TWILIO_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !sid.isEmpty, !token.isEmpty else { throw InboxError.response(0, "twilio_not_configured") }
+        return (sid, token)
+    }
+
+    private static func listMessages(account sid: String, token: String, field: String, address: String) async throws -> [[String: Any]] {
+        var components = URLComponents(string: "https://api.twilio.com/2010-04-01/Accounts/\(sid)/Messages.json")!
+        components.queryItems = [
+            URLQueryItem(name: field, value: "whatsapp:\(address)"),
+            URLQueryItem(name: "PageSize", value: "100")
+        ]
+        // Twilio reads a raw plus as a space, which matches no WhatsApp sender.
+        components.percentEncodedQuery = components.percentEncodedQuery?
+            .replacingOccurrences(of: "+", with: "%2B")
+        guard var page = components.url else { throw InboxError.unexpectedResponse }
+        var rows: [[String: Any]] = []
+        for _ in 0..<4 {
+            var request = URLRequest(url: page, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            let encoded = Data("\(sid):\(token)".utf8).base64EncodedString()
+            request.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw InboxError.response((response as? HTTPURLResponse)?.statusCode ?? 0, "twilio_unavailable")
+            }
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
+            rows.append(contentsOf: json["messages"] as? [[String: Any]] ?? [])
+            guard let next = json["next_page_uri"] as? String, !next.isEmpty, let url = pageURL(next) else { break }
+            page = url
+        }
+        return rows
+    }
+
+    private static func pageURL(_ next: String) -> URL? {
+        if next.hasPrefix("https://") { return URL(string: next) }
+        if next.hasPrefix("/") { return URL(string: "https://api.twilio.com" + next) }
+        return nil
+    }
+
+    private static func customerPhone(in row: [String: Any], lineDigits: String) -> String? {
+        guard let from = whatsAppPhone(row["from"] as? String),
+              let to = whatsAppPhone(row["to"] as? String) else { return nil }
+        let fromDigits = from.filter(\.isNumber)
+        let toDigits = to.filter(\.isNumber)
+        if fromDigits == lineDigits, toDigits != lineDigits { return to }
+        if toDigits == lineDigits, fromDigits != lineDigits { return from }
+        return nil
+    }
+
+    private static func message(from row: [String: Any], line: String) -> Message? {
+        guard let sid = row["sid"] as? String, !sid.isEmpty else { return nil }
+        let raw = (row["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mediaCount = Int(row["num_media"] as? String ?? "") ?? (row["num_media"] as? Int ?? 0)
+        let body = raw.isEmpty && mediaCount > 0 ? "[Media message]" : raw
+        guard !body.isEmpty else { return nil }
+        let direction = ((row["direction"] as? String) ?? "").hasPrefix("outbound") ? "outbound" : "inbound"
+        let stamp = (row["date_sent"] as? String).flatMap(nonEmpty) ?? (row["date_created"] as? String).flatMap(nonEmpty)
+        guard let stamp, let createdAt = sentDate(stamp) else { return nil }
+        let business = line.hasPrefix("+") ? line : "+\(line.filter(\.isNumber))"
+        return Message(
+            id: sid, direction: direction, body: body, createdAt: createdAt,
+            userId: nil, businessPhoneE164: business
+        )
+    }
+
+    private static func whatsAppPhone(_ value: String?) -> String? {
+        guard let value else { return nil }
+        guard value.lowercased().hasPrefix("whatsapp:") else { return nil }
+        let phone = String(value.dropFirst("whatsapp:".count))
+        guard phone.hasPrefix("+"), phone.count > 4 else { return nil }
+        return phone
+    }
+
+    private static func nonEmpty(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func sentDate(_ value: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss Z"
+        if let date = formatter.date(from: value) { return date }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: value)
+    }
 }
 
-struct Conversation: Decodable, Identifiable {
+struct Conversation: Decodable, Identifiable, Sendable {
     let phoneE164: String
     let displayLabel: String
     let preview: String
     let lastAt: Date
     let userId: String?
-    var id: String { phoneE164 }
+    let channel: String
+    var id: String { channel == "messenger" ? "messenger:\(phoneE164)" : phoneE164 }
+
+    init(
+        phoneE164: String, displayLabel: String, preview: String, lastAt: Date,
+        userId: String?, channel: String = "whatsapp"
+    ) {
+        self.phoneE164 = phoneE164
+        self.displayLabel = displayLabel
+        self.preview = preview
+        self.lastAt = lastAt
+        self.userId = userId
+        self.channel = channel
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        phoneE164 = try container.decode(String.self, forKey: .phoneE164)
+        displayLabel = try container.decode(String.self, forKey: .displayLabel)
+        preview = try container.decode(String.self, forKey: .preview)
+        lastAt = try container.decode(Date.self, forKey: .lastAt)
+        userId = try container.decodeIfPresent(String.self, forKey: .userId)
+        channel = try container.decodeIfPresent(String.self, forKey: .channel) ?? "whatsapp"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case phoneE164, displayLabel, preview, lastAt, userId, channel
+    }
 }
 
-struct Message: Decodable, Identifiable {
+struct Message: Decodable, Identifiable, Sendable {
     let id: String
     let direction: String
     let body: String
@@ -132,7 +297,7 @@ struct BookingOffer: Decodable, Identifiable {
     }
 }
 
-struct StaffSession: Decodable {
+struct StaffSession: Decodable, Sendable {
     let accessToken: String
     let refreshToken: String
 }
@@ -167,6 +332,18 @@ enum InboxError: LocalizedError {
             return "Twilio credentials are not set, so the WhatsApp numbers cannot be loaded."
         case .response(_, "twilio_unavailable"):
             return "WhatsApp numbers could not be loaded from Twilio."
+        case .response(_, "cloud_api_not_configured"):
+            return "The phone line needs a Meta Cloud API token before Instaclean Chat can send from it."
+        case .response(_, "session_window_closed"):
+            return "Reply from the phone. Instaclean Chat can send on this number only within 24 hours of the customer’s last message."
+        case .response(_, "cloud_api_rejected"):
+            return "WhatsApp did not accept the message from the phone number."
+        case .response(_, "messenger_not_configured"):
+            return "Messenger needs a Facebook Page token before Instaclean Chat can send a reply."
+        case .response(_, "messenger_window_closed"):
+            return "Reply from the Facebook Page. Instaclean Chat can send a Messenger reply only within 24 hours of the customer’s last message."
+        case .response(_, "messenger_rejected"):
+            return "Messenger did not accept the reply."
         case .response(_, "email_taken"):
             return "This Google email already has an Instaclean account. Sign in with phone or email."
         case .response(let status, let reason):
@@ -181,7 +358,13 @@ enum InboxError: LocalizedError {
     }
 }
 
-struct InboxAPI {
+struct InboxAPI: Sendable {
+    private struct StaffLine: Decodable {
+        let name: String
+        let phone: String
+        let channel: String
+    }
+    private struct StaffLines: Decodable { let lines: [StaffLine] }
     private struct Threads: Decodable { let threads: [Conversation] }
     private struct Messages: Decodable { let messages: [Message] }
     private struct Services: Decodable { let services: [MithrilService] }
@@ -205,26 +388,123 @@ struct InboxAPI {
 
     static let productionBaseURL = URL(string: "https://api.tryinstaclean.com")!
     static let localBaseURL = URL(string: "http://127.0.0.1:4000")!
+    static let baseURLEnvironmentKey = "MITHRIL_BASE_URL"
+    private static let healthPath = "health"
+    private static let reachabilityTimeout: TimeInterval = 8
+    private static let selection = BaseURLSelection()
 
-    /// `MITHRIL_BASE_URL` when the process was started with it, otherwise the
-    /// local Mithril server for debug builds and production for release builds.
-    static var resolvedBaseURL: URL {
-        let configured = ProcessInfo.processInfo.environment["MITHRIL_BASE_URL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let url = URL(string: configured), url.scheme != nil, url.host != nil {
-            return url
-        }
-        #if DEBUG
-        return localBaseURL
-        #else
-        return productionBaseURL
-        #endif
+    /// Production unless `MITHRIL_BASE_URL` pins a host, or production does not answer and the local server is used.
+    static var resolvedBaseURL: URL { selection.current }
+
+    private let pinnedBaseURL: URL?
+
+    init(baseURL: URL? = nil) {
+        pinnedBaseURL = baseURL
     }
 
-    private let baseURL: URL
+    /// Picks production, then the local server when production's health check does not succeed.
+    func prepare() async -> URL {
+        if let pinnedBaseURL { return pinnedBaseURL }
+        return await Self.selection.resolve()
+    }
 
-    init(baseURL: URL = InboxAPI.resolvedBaseURL) {
-        self.baseURL = baseURL
+    private var activeBaseURL: URL { pinnedBaseURL ?? Self.resolvedBaseURL }
+
+    private static func configuredBaseURL() -> URL? {
+        let configured = ProcessInfo.processInfo.environment[baseURLEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let url = URL(string: configured), url.scheme != nil, url.host != nil else { return nil }
+        return url
+    }
+
+    private static func chooseReachableBaseURL() async -> URL {
+        if let configured = configuredBaseURL() { return configured }
+        if await isReachable(productionBaseURL) { return productionBaseURL }
+        return localBaseURL
+    }
+
+    private static func isReachable(_ baseURL: URL) async -> Bool {
+        let endpoint = baseURL.appending(path: healthPath)
+        var request = URLRequest(
+            url: endpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: reachabilityTimeout
+        )
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = reachabilityTimeout
+        configuration.timeoutIntervalForResource = reachabilityTimeout
+        configuration.urlCache = nil
+        let client = URLSession(configuration: configuration)
+        defer { client.finishTasksAndInvalidate() }
+        do {
+            let (_, response) = try await client.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return false }
+            return (200..<300).contains(http.statusCode)
+        } catch {
+            return false
+        }
+    }
+
+    private final class BaseURLSelection: Sendable {
+        private struct State {
+            var url: URL
+            var didResolve: Bool
+            var probe: Task<URL, Never>?
+        }
+
+        private let lock: OSAllocatedUnfairLock<State>
+
+        init() {
+            let initial = InboxAPI.configuredBaseURL().map {
+                State(url: $0, didResolve: true, probe: nil)
+            } ?? State(url: InboxAPI.productionBaseURL, didResolve: false, probe: nil)
+            lock = OSAllocatedUnfairLock(initialState: initial)
+        }
+
+        var current: URL { lock.withLock { $0.url } }
+
+        func resolve() async -> URL {
+            enum Step {
+                case ready(URL)
+                case wait(Task<URL, Never>)
+                case start
+            }
+
+            let step = lock.withLock { state -> Step in
+                if state.didResolve { return .ready(state.url) }
+                if let probe = state.probe { return .wait(probe) }
+                return .start
+            }
+
+            switch step {
+            case .ready(let url):
+                return url
+            case .wait(let probe):
+                let chosen = await probe.value
+                store(chosen)
+                return chosen
+            case .start:
+                let created = Task { await InboxAPI.chooseReachableBaseURL() }
+                let winner = lock.withLock { state -> Task<URL, Never> in
+                    if let probe = state.probe { return probe }
+                    state.probe = created
+                    return created
+                }
+                let chosen = await winner.value
+                store(chosen)
+                return chosen
+            }
+        }
+
+        private func store(_ chosen: URL) {
+            lock.withLock { state in
+                state.url = chosen
+                state.didResolve = true
+                state.probe = nil
+            }
+        }
     }
 
     func signIn(login: String, password: String) async throws -> StaffSession {
@@ -245,19 +525,65 @@ struct InboxAPI {
         )
     }
 
-    func conversations(_ session: StaffSession) async throws -> [Conversation] {
+    func whatsAppLines(_ session: StaffSession) async throws -> [WhatsAppLine] {
+        let result: StaffLines = try await request(
+            "direct/admin/whatsapp/lines", session: session
+        )
+        return result.lines.map {
+            WhatsAppLine(name: $0.name, phone: $0.phone, channel: $0.channel)
+        }
+    }
+
+    func syncCoexistence(_ session: StaffSession) async throws {
+        let _: Acknowledgement = try await request(
+            "direct/admin/whatsapp/coexistence/sync", session: session, body: [String: String]()
+        )
+    }
+
+    func messengerThreads(_ session: StaffSession) async throws -> [Conversation] {
         let result: Threads = try await request(
-            "direct/admin/whatsapp/threads", session: session
+            "direct/admin/messenger/threads", session: session
         )
         return result.threads
     }
 
-    func messages(phone: String, session: StaffSession) async throws -> [Message] {
+    func messengerMessages(psid: String, session: StaffSession) async throws -> [Message] {
         let result: Messages = try await request(
-            "direct/admin/whatsapp/messages", session: session,
-            query: [URLQueryItem(name: "phone", value: phone)]
+            "direct/admin/messenger/messages", session: session,
+            query: [URLQueryItem(name: "psid", value: psid)]
         )
         return result.messages
+    }
+
+    func sendMessenger(psid: String, body: String, session: StaffSession) async throws {
+        let result: Acknowledgement = try await request(
+            "direct/admin/messenger/send", session: session,
+            body: ["psid": psid, "body": body]
+        )
+        guard result.ok else { throw InboxError.unexpectedResponse }
+    }
+
+    func conversations(_ session: StaffSession, line: String? = nil) async throws -> [Conversation] {
+        let result: Threads = try await request(
+            "direct/admin/whatsapp/threads", session: session,
+            query: lineQuery(line)
+        )
+        return result.threads
+    }
+
+    func messages(phone: String, line: String? = nil, session: StaffSession) async throws -> [Message] {
+        var query = [URLQueryItem(name: "phone", value: phone)]
+        query.append(contentsOf: lineQuery(line))
+        let result: Messages = try await request(
+            "direct/admin/whatsapp/messages", session: session,
+            query: query
+        )
+        return result.messages
+    }
+
+    private func lineQuery(_ line: String?) -> [URLQueryItem] {
+        guard let line, !line.isEmpty else { return [] }
+        return [URLQueryItem(name: "business", value: line)]
     }
 
     func send(phone: String, body: String, from line: String?, session: StaffSession) async throws -> Bool {
@@ -307,7 +633,7 @@ struct InboxAPI {
         _ path: String, session: StaffSession? = nil,
         query: [URLQueryItem] = [], body: (any Encodable)? = nil
     ) async throws -> T {
-        let endpoint = baseURL.appending(path: path)
+        let endpoint = activeBaseURL.appending(path: path)
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
         if !query.isEmpty {
             components.queryItems = query

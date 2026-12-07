@@ -56,6 +56,7 @@ struct InboxRoot: View {
             }
         }
         .background(Theme.canvas)
+        .task { await store.prepareConnection() }
         .alert("Instaclean Chat", isPresented: Binding(
             get: { store.error != nil },
             set: { if !$0 { store.error = nil } }
@@ -110,8 +111,9 @@ struct InboxRoot: View {
                 if !Task.isCancelled { await store.refresh() }
             }
         }
-        .onChange(of: store.selection) { _, _ in
-            Task { await store.refresh() }
+        .onChange(of: store.selection) { _, phone in
+            guard phone != nil else { return }
+            Task { await store.showSelectedThread() }
         }
     }
 
@@ -159,6 +161,12 @@ struct InboxRoot: View {
                     }
                 }
             }
+            if store.phoneLineAvailable {
+                Divider()
+                Button("Sync phone chats") {
+                    Task { await store.syncCoexistence() }
+                }
+            }
         } label: {
             HStack(spacing: 7) {
                 Circle().fill(Theme.online).frame(width: 7, height: 7)
@@ -177,7 +185,7 @@ struct InboxRoot: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Switch WhatsApp number. Connected to \(InboxAPI.resolvedBaseURL.host ?? "Mithril")")
+        .help("Switch WhatsApp number. Connected to \(store.serverURL.host ?? "Mithril")")
     }
 
     private var searchField: some View {
@@ -188,9 +196,22 @@ struct InboxRoot: View {
                 .textFieldStyle(.plain)
                 .font(AppFont.control)
                 .focused($searchFocused)
-            Text("⌘K")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Theme.inkFaint)
+            if search.isEmpty {
+                Text("⌘K")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.inkFaint)
+            } else {
+                Button {
+                    search = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.inkFaint)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+            }
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
@@ -221,7 +242,12 @@ struct InboxRoot: View {
         if let thread = visible.first(where: { $0.id == store.selection }) {
             ConversationPane(thread: thread, store: store)
         } else if store.threads.isEmpty {
-            CaughtUp(store: store)
+            if store.busy {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                CaughtUp(store: store)
+            }
         } else if visible.isEmpty {
             ContentUnavailableView(
                 search.isEmpty ? "No conversations here." : "No matching conversations",
@@ -281,7 +307,7 @@ struct SignInScreen: View {
                 Text("Sign in with your Instaclean staff account.")
                     .font(AppFont.body)
                     .foregroundStyle(Theme.inkMuted)
-                Text(InboxAPI.resolvedBaseURL.absoluteString)
+                Text(store.serverURL.absoluteString)
                     .font(AppFont.meta)
                     .foregroundStyle(Theme.inkFaint)
                 TextField("Staff email or phone", text: $login)

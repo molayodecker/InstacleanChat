@@ -36,12 +36,12 @@ struct ConversationPane: View {
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    Image(systemName: "phone.fill")
+                    Image(systemName: thread.isMessenger ? "bubble.left.fill" : "phone.fill")
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(3)
-                        .background(Theme.whatsApp, in: Circle())
-                    Text(thread.phone)
+                        .background(thread.isMessenger ? Theme.brandBlue : Theme.whatsApp, in: Circle())
+                    Text(thread.isMessenger ? "Messenger" : thread.phone)
                         .font(AppFont.meta)
                         .foregroundStyle(Theme.inkMuted)
                         .lineLimit(1)
@@ -51,11 +51,13 @@ struct ConversationPane: View {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 WindowChip(thread: thread, now: context.date)
             }
-            Button { store.presentBooking() } label: {
-                Label("Book", systemImage: "calendar")
+            if !thread.isMessenger {
+                Button { store.presentBooking() } label: {
+                    Label("Book", systemImage: "calendar")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .help("New booking (⌘B)")
             }
-            .buttonStyle(SecondaryButtonStyle())
-            .help("New booking (⌘B)")
             assigneeMenu
             Button { store.showInspector.toggle() } label: {
                 Image(systemName: "sidebar.right")
@@ -305,7 +307,9 @@ struct ConversationPane: View {
         return VStack(alignment: .leading, spacing: 8) {
             modePicker
             TextField(
-                store.composerMode == .reply ? "Reply to \(first) on WhatsApp" : "Internal note, only visible to staff",
+                store.composerMode == .reply
+                    ? "Reply to \(first) on \(thread.isMessenger ? "Messenger" : "WhatsApp")"
+                    : "Internal note, only visible to staff",
                 text: draft,
                 axis: .vertical
             )
@@ -409,17 +413,21 @@ struct ConversationPane: View {
                 Text("The 24-hour reply window has closed")
                     .font(AppFont.controlStrong)
                     .foregroundStyle(Theme.ink)
-                Text("WhatsApp only allows approved templates until \(thread.name.split(separator: " ").first.map(String.init) ?? "they") replies.")
+                Text(thread.isMessenger
+                     ? "Messenger only accepts a reply within 24 hours. After that, answer from the Facebook Page until they message again."
+                     : "WhatsApp only allows approved templates until \(thread.name.split(separator: " ").first.map(String.init) ?? "they") replies.")
                     .font(AppFont.meta)
                     .foregroundStyle(Theme.inkMuted)
             }
             Spacer()
-            Button {
-                store.presentTemplates()
-            } label: {
-                Label("Send template", systemImage: "rectangle.on.rectangle")
+            if !thread.isMessenger {
+                Button {
+                    store.presentTemplates()
+                } label: {
+                    Label("Send template", systemImage: "rectangle.on.rectangle")
+                }
+                .buttonStyle(InkButtonStyle())
             }
-            .buttonStyle(InkButtonStyle())
         }
         .padding(12)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -569,7 +577,7 @@ struct InspectorPanel: View {
                         .tracking(0.66)
                         .textCase(.uppercase)
                         .foregroundStyle(Theme.inkFaint)
-                    detailRow("Phone", thread.phone)
+                    detailRow(thread.isMessenger ? "Channel" : "Phone", thread.isMessenger ? "Messenger" : thread.phone)
                     detailRow("Address", store.latestBooking?.address ?? "Not on file")
                     detailRow("Access notes", "Not on file")
                 }

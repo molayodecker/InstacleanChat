@@ -7,8 +7,10 @@ if [[ "$(uname -s)" != Darwin ]] || ! xcrun --find swift >/dev/null 2>&1; then
     exit 1
 fi
 
-# `open` drops the environment. Exec the binary so this value reaches the process.
-export MITHRIL_BASE_URL="${MITHRIL_BASE_URL:-http://127.0.0.1:4000}"
+# The app tries production first and uses the local server when production does not answer.
+# Set MITHRIL_BASE_URL before this script to pin one host.
+production_base_url="https://api.tryinstaclean.com"
+local_base_url="http://127.0.0.1:4000"
 
 # The WhatsApp menu reads Twilio's sender list. The token stays out of the app
 # and is only passed into this process when the file is present.
@@ -40,9 +42,15 @@ mkdir -p "$app/Contents/MacOS"
 install -m 755 "$bin_path/InstacleanChat" "$app/Contents/MacOS/InstacleanChat"
 install -m 644 Info.plist "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
-# Launch Services has to open the bundle. `open --env` keeps MITHRIL_BASE_URL, which a
+# Launch Services has to open the bundle. `open --env` keeps variables that a
 # plain exec of the binary does not register well enough for the Google sign-in sheet.
-open_args=(--env "MITHRIL_BASE_URL=$MITHRIL_BASE_URL")
+open_args=()
+if [[ -n "${MITHRIL_BASE_URL:-}" ]]; then
+    open_args+=(--env "MITHRIL_BASE_URL=$MITHRIL_BASE_URL")
+    echo "Mithril host pinned to $MITHRIL_BASE_URL"
+else
+    echo "Mithril host: $production_base_url (falls back to $local_base_url)"
+fi
 if [[ -n "${TWILIO_ACCOUNT_SID:-}" && -n "${TWILIO_AUTH_TOKEN:-}" ]]; then
     open_args+=(--env "TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID" --env "TWILIO_AUTH_TOKEN=$TWILIO_AUTH_TOKEN")
 else

@@ -40,14 +40,20 @@ struct TriageList: View {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if threads.isEmpty {
                         VStack(spacing: 8) {
-                            Image(systemName: "tray")
-                                .font(.system(size: 22))
-                                .foregroundStyle(Theme.inkFaint)
-                            Text(search.isEmpty ? "No conversations here." : "No matching conversations")
+                            if store.busy {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "tray")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(Theme.inkFaint)
+                            }
+                            Text(emptyTitle)
                                 .font(AppFont.meta)
                                 .foregroundStyle(Theme.inkMuted)
+                                .multilineTextAlignment(.center)
                         }
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 280)
                         .padding(.top, 48)
                     } else {
                         ForEach(groups, id: \.0.id) { group, items in
@@ -62,6 +68,8 @@ struct TriageList: View {
                 }
                 .padding(.bottom, 12)
             }
+            .id(store.businessLine ?? "all")
+            .refreshable { await store.refresh() }
             .focusable()
             .focusEffectDisabled()
             .onKeyPress(.upArrow) {
@@ -94,6 +102,13 @@ struct TriageList: View {
         }
         .padding(.top, 10)
         .padding(.leading, 6)
+    }
+
+    private var emptyTitle: String {
+        if store.busy { return "Loading chats…" }
+        if !search.isEmpty { return "No matching conversations" }
+        if store.businessLine != nil { return "No chats on this number." }
+        return "No conversations here."
     }
 
     private func count(for filter: ThreadFilter) -> Int {
@@ -236,6 +251,7 @@ struct QueueStrip: View {
                 }
                 .padding(.bottom, 16)
             }
+            .refreshable { await store.refresh() }
         }
         .frame(maxHeight: .infinity)
         .background(Theme.strip)

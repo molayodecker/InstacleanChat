@@ -4,15 +4,15 @@ A native SwiftUI inbox for Instaclean staff. It uses the same WhatsApp threads, 
 
 ## Run on a Mac
 
-Requires macOS 14 or newer and Xcode 15 or newer. Local runs talk to the Mithril server on this machine. Start Mithril first, then:
+Requires macOS 14 or newer and Xcode 15 or newer. Start the local Mithril server only when you want the fallback host. Then:
 
 ```bash
 ./run-local.sh
 ```
 
-That sets `MITHRIL_BASE_URL` to `http://127.0.0.1:4000` and launches the debug app with that environment. Override the variable before the script if Mithril is on another host. Sign in with a staff email or phone and password from that local database.
+The app uses `https://api.tryinstaclean.com`. When that host does not answer, it uses `http://127.0.0.1:4000`. Set `MITHRIL_BASE_URL` before the script to pin one host. Sign in with a staff account for the server shown on the sign-in screen.
 
-`open` does not pass shell variables into an app, so local testing goes through `run-local.sh`. A release bundle uses `https://api.tryinstaclean.com`:
+`open` does not pass shell variables into an app, so launching with Twilio credentials goes through `run-local.sh`. A release bundle uses the same host choice:
 
 ```bash
 ./build-app.sh
@@ -29,7 +29,7 @@ This version supports text replies to existing conversations. It inherits Mithri
 
 ## Verify on macOS
 
-1. Run `./run-local.sh` and confirm the sign-in screen shows `http://127.0.0.1:4000`.
+1. Run `./run-local.sh` and confirm the sign-in screen shows `https://api.tryinstaclean.com`, or `http://127.0.0.1:4000` when production does not answer.
 2. Sign in with an authorized staff account and compare the inbox with Instaclean Direct.
 3. Use an internal test WhatsApp contact to confirm incoming updates and send a reply. Verify it appears in Direct and on the test phone.
 4. Sign out and confirm that the app returns to the staff sign-in screen.

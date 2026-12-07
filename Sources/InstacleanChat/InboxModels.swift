@@ -55,7 +55,9 @@ struct Thread: Identifiable {
     var userId: String?
     var initials: String
     var avatar: Int
-    var id: String { phone }
+    var channel: String = "whatsapp"
+    var id: String { channel == "messenger" ? "messenger:\(phone)" : phone }
+    var isMessenger: Bool { channel == "messenger" }
 
     var windowClosed: Bool {
         guard let lastInbound else { return group == .windowClosed }
@@ -84,6 +86,9 @@ struct Thread: Identifiable {
         }
         if windowClosed {
             result.append(ThreadTag(title: "Window closed", tone: .muted))
+        }
+        if isMessenger, result.contains(where: { $0.title == "Messenger" }) == false {
+            result.insert(ThreadTag(title: "Messenger", tone: .service), at: 0)
         }
         return result
     }
