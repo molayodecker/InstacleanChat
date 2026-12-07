@@ -56,6 +56,7 @@ struct InboxRoot: View {
             }
         }
         .background(Theme.canvas)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task { await store.prepareConnection() }
         .alert("Instaclean Chat", isPresented: Binding(
             get: { store.error != nil },
@@ -72,7 +73,7 @@ struct InboxRoot: View {
         return VStack(spacing: 0) {
             titleBar
             Divider().overlay(Theme.border)
-            HStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
                 Group {
                     if store.listCollapsed {
                         QueueStrip(threads: visible, store: store)
@@ -81,8 +82,10 @@ struct InboxRoot: View {
                     }
                 }
                 .frame(width: store.listCollapsed ? 76 : 340)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
                 Divider().overlay(Theme.border)
                 detail(visible)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 if store.showInspector {
                     Divider().overlay(Theme.border)
                     InspectorPanel(store: store)
@@ -93,6 +96,7 @@ struct InboxRoot: View {
         }
         .animation(.snappy, value: store.listCollapsed)
         .animation(.snappy, value: store.showInspector)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
             shortcut("k") { searchFocused = true }
             shortcut("n") { store.presentTemplates() }

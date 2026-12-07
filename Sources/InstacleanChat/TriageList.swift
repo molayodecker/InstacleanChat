@@ -83,7 +83,7 @@ struct TriageList: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 16)
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.surface)
     }
 
