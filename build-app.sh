@@ -18,10 +18,7 @@ install -m 644 Info.plist "$app/Contents/Info.plist"
 # normal resource so a moved app can draw it without Bundle.module.
 rm -rf "$app/Contents/MacOS/InstacleanChat_InstacleanChat.bundle"
 rm -rf "$app/Contents/Resources/InstacleanChat_InstacleanChat.bundle"
-logo="$bin_path/InstacleanChat_InstacleanChat.bundle/InstacleanLogo.png"
-if [[ -f "$logo" ]]; then
-    install -m 644 "$logo" "$app/Contents/Resources/InstacleanLogo.png"
-fi
+install -m 644 Sources/InstacleanChat/Resources/InstacleanLogo.png "$app/Contents/Resources/InstacleanLogo.png"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "$app"

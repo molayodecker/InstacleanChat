@@ -164,7 +164,7 @@ final class InboxStore: ObservableObject {
     }
 
     func refresh() async {
-        guard connected, !sending else { return }
+        guard connected, !busy, !sending else { return }
         await reloadInbox(generation: inboxGeneration, reuseLineMatches: true)
     }
 
@@ -203,6 +203,7 @@ final class InboxStore: ObservableObject {
             } else {
                 entries = []
             }
+            guard generation == inboxGeneration else { return }
             persistCache()
         } catch {
             if generation == inboxGeneration, !Task.isCancelled, !(error is CancellationError) {
@@ -381,6 +382,7 @@ final class InboxStore: ObservableObject {
             noteOutbound(phone: phone, preview: body, at: .now)
             if let draft, drafts[phone] == draft { drafts[phone] = "" }
         } catch {
+            guard generation == inboxGeneration else { return false }
             if error is URLError || (error as? InboxError).map(isUnconfirmed) == true {
                 self.error = "The send could not be confirmed. Check the conversation before sending again."
             } else {
@@ -400,7 +402,10 @@ final class InboxStore: ObservableObject {
                 try await loadMessages(phone, generation: generation, line: line)
             } else if selection == phone {
                 try await loadMessages(phone, generation: generation, line: line)
-                apply(try await authorized { try await self.api.conversations($0, line: line) })
+                guard generation == inboxGeneration else { return true }
+                let conversations = try await authorized { try await self.api.conversations($0, line: line) }
+                guard generation == inboxGeneration else { return true }
+                apply(conversations)
             }
         } catch {
             if generation == inboxGeneration {
@@ -430,11 +435,14 @@ final class InboxStore: ObservableObject {
 
     private func attachMessenger() async {
         guard let session else { return }
+        let generation = inboxGeneration
         let rows: [Conversation]
         do {
             rows = try await api.messengerThreads(session)
+            guard generation == inboxGeneration else { return }
             messengerNote = nil
         } catch let error as InboxError {
+            guard generation == inboxGeneration else { return }
             if case .response(404, _) = error {
                 messengerNote = "Messenger is not on this server yet."
             } else {
@@ -442,6 +450,7 @@ final class InboxStore: ObservableObject {
             }
             return
         } catch {
+            guard generation == inboxGeneration else { return }
             messengerNote = error.localizedDescription
             return
         }
@@ -616,6 +625,8 @@ final class InboxStore: ObservableObject {
     }
 
     private func clearSession() {
+        inboxGeneration += 1
+        busy = false
         session = nil
         connected = false
         selection = nil
@@ -730,18 +741,21 @@ final class InboxStore: ObservableObject {
 
     func syncCoexistence() async {
         guard connected, !busy, !sending else { return }
+        let generation = inboxGeneration
+        let line = businessLine
         busy = true
         error = nil
-        defer { busy = false }
+        defer { if generation == inboxGeneration { busy = false } }
         do {
             try await authorized { try await self.api.syncCoexistence($0) }
+            guard generation == inboxGeneration else { return }
             notice = "Phone chats are syncing. Refresh in a moment to see them."
-            let line = businessLine
             let conversations = try await authorized { try await self.api.conversations($0, line: line) }
+            guard generation == inboxGeneration else { return }
             apply(conversations)
             persistCache()
         } catch {
-            self.error = error.localizedDescription
+            if generation == inboxGeneration { self.error = error.localizedDescription }
         }
     }
 

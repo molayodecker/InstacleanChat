@@ -44,10 +44,7 @@ install -m 644 Info.plist "$app/Contents/Info.plist"
 # normal resource so the packaged app can draw it.
 rm -rf "$app/Contents/MacOS/InstacleanChat_InstacleanChat.bundle"
 rm -rf "$app/Contents/Resources/InstacleanChat_InstacleanChat.bundle"
-logo="$bin_path/InstacleanChat_InstacleanChat.bundle/InstacleanLogo.png"
-if [[ -f "$logo" ]]; then
-    install -m 644 "$logo" "$app/Contents/Resources/InstacleanLogo.png"
-fi
+install -m 644 Sources/InstacleanChat/Resources/InstacleanLogo.png "$app/Contents/Resources/InstacleanLogo.png"
 codesign --force --sign - "$app"
 # Launch Services has to open the bundle. `open --env` keeps variables that a
 # plain exec of the binary does not register well enough for the Google sign-in sheet.
@@ -61,6 +58,6 @@ fi
 if [[ -n "${TWILIO_ACCOUNT_SID:-}" && -n "${TWILIO_AUTH_TOKEN:-}" ]]; then
     open_args+=(--env "TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID" --env "TWILIO_AUTH_TOKEN=$TWILIO_AUTH_TOKEN")
 else
-    echo "Twilio credentials were not found, so the WhatsApp numbers cannot be loaded." >&2
+    echo "Twilio credentials were not found. Loading WhatsApp through Mithril." >&2
 fi
 open "${open_args[@]}" "$app"
