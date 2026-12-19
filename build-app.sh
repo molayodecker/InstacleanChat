@@ -13,6 +13,11 @@ bin_path="$(swift build --configuration "$configuration" --show-bin-path)"
 app="$PWD/dist/Instaclean Chat.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin_path/InstacleanChat" "$app/Contents/MacOS/InstacleanChat"
+shopt -s nullglob
+for dylib in "$bin_path"/*.dylib; do
+    install -m 755 "$dylib" "$app/Contents/MacOS/$(basename "$dylib")"
+    codesign --force --sign - "$app/Contents/MacOS/$(basename "$dylib")"
+done
 install -m 644 Info.plist "$app/Contents/Info.plist"
 # Swift's resource bundle is not a signable Mac bundle. Ship the logo as a
 # normal resource so a moved app can draw it without Bundle.module.
