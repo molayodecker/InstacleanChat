@@ -73,16 +73,44 @@ struct InstacleanMark: View {
     }
 
     static var image: NSImage {
-        let urls = [
-            Bundle.module.url(forResource: "InstacleanLogo", withExtension: "png"),
-            Bundle.main.url(forResource: "InstacleanLogo", withExtension: "png")
-        ]
-        for case let url? in urls {
+        for url in logoURLs {
             if let image = NSImage(contentsOf: url), image.isValid { return image }
         }
         return NSImage(size: NSSize(width: 1, height: 1))
     }
+
+    // Bundle.module calls fatalError when the SwiftPM resource bundle is missing.
+    // Packaged apps ship InstacleanLogo.png in Contents/Resources instead.
+    private static var logoURLs: [URL] {
+        var urls: [URL] = []
+        if let packaged = Bundle.main.url(forResource: "InstacleanLogo", withExtension: "png") {
+            urls.append(packaged)
+        }
+        if let bundled = resourceBundle?.url(forResource: "InstacleanLogo", withExtension: "png") {
+            urls.append(bundled)
+        }
+        return urls
+    }
+
+    private static var resourceBundle: Bundle? {
+        let name = "InstacleanChat_InstacleanChat.bundle"
+        let directories = [
+            Bundle.main.resourceURL,
+            Bundle.main.bundleURL,
+            Bundle.main.executableURL?.deletingLastPathComponent(),
+            Bundle(for: BundleToken.self).resourceURL,
+            Bundle(for: BundleToken.self).bundleURL
+        ]
+        for directory in directories.compactMap({ $0 }) {
+            if let bundle = Bundle(url: directory.appendingPathComponent(name)) {
+                return bundle
+            }
+        }
+        return nil
+    }
 }
+
+private final class BundleToken {}
 
 struct MarkTile: View {
     var side: CGFloat = 28

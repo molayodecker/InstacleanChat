@@ -10,6 +10,13 @@ struct WhatsAppLine: Identifiable, Equatable {
 }
 
 enum TwilioWhatsApp {
+    static var isConfigured: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        let sid = environment["TWILIO_ACCOUNT_SID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let token = environment["TWILIO_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !sid.isEmpty && !token.isEmpty
+    }
+
     static func lines() async throws -> [WhatsAppLine] {
         let (sid, token) = try credentials()
 

@@ -212,6 +212,7 @@ struct InboxRoot: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
+        .disabled(store.sending)
         .help("Switch WhatsApp number. Connected to \(store.serverURL.host ?? "Mithril")")
     }
 

@@ -62,6 +62,7 @@ final class InboxStore: ObservableObject {
     }
 
     func selectLine(_ phone: String) {
+        guard !sending else { return }
         guard whatsAppLines.contains(where: { $0.phone == phone }), businessLine != phone else { return }
         businessLine = phone
         linePinned = true
@@ -173,7 +174,7 @@ final class InboxStore: ObservableObject {
         busy = true
         defer { if generation == inboxGeneration { busy = false } }
         do {
-            if let line, isTwilioSender(line) {
+            if let line, readsTwilioDirectly(line) {
                 let inbox = try await TwilioWhatsApp.inbox(for: line)
                 guard generation == inboxGeneration else { return }
                 twilioMessages = Dictionary(uniqueKeysWithValues: inbox.map {
@@ -223,10 +224,13 @@ final class InboxStore: ObservableObject {
         return !line.onPhone
     }
 
+    private func readsTwilioDirectly(_ phone: String) -> Bool {
+        TwilioWhatsApp.isConfigured && isTwilioSender(phone)
+    }
+
     func attachments(for messageID: String) async throws -> [ChatAttachment] {
         if channel == .whatsapp,
-           let businessLine,
-           whatsAppLines.first(where: { digits($0.phone) == digits(businessLine) })?.onPhone == true {
+           !(businessLine.map(readsTwilioDirectly) ?? false) {
             return try await authorized { session in
                 try await self.api.whatsAppMedia(messageID: messageID, session: session)
             }
@@ -364,10 +368,13 @@ final class InboxStore: ObservableObject {
         error = nil
         notice = nil
         defer { sending = false }
+        let line = businessLine
+        let generation = inboxGeneration
         do {
             let audited = try await authorized {
-                try await self.api.send(phone: phone, body: body, from: self.businessLine, session: $0)
+                try await self.api.send(phone: phone, body: body, from: line, session: $0)
             }
+            guard generation == inboxGeneration else { return true }
             if !audited {
                 notice = "Twilio accepted the reply. Mithril could not add it to the inbox history."
             }
@@ -382,21 +389,23 @@ final class InboxStore: ObservableObject {
             return false
         }
         do {
-            if let line = businessLine, isTwilioSender(line), selection == phone {
+            guard generation == inboxGeneration else { return true }
+            if let line, readsTwilioDirectly(line), selection == phone {
                 var history = twilioMessages[phone] ?? []
                 history.append(Message(
                     id: UUID().uuidString, direction: "outbound", body: body, createdAt: .now,
                     userId: nil, businessPhoneE164: line
                 ))
                 twilioMessages[phone] = history
-                try await loadMessages(phone)
+                try await loadMessages(phone, generation: generation, line: line)
             } else if selection == phone {
-                try await loadMessages(phone)
-                let line = self.businessLine
+                try await loadMessages(phone, generation: generation, line: line)
                 apply(try await authorized { try await self.api.conversations($0, line: line) })
             }
         } catch {
-            self.error = "Twilio accepted the reply. The inbox could not refresh."
+            if generation == inboxGeneration {
+                self.error = "Twilio accepted the reply. The inbox could not refresh."
+            }
         }
         return true
     }
@@ -443,6 +452,8 @@ final class InboxStore: ObservableObject {
                 existing.preview = conversation.preview
                 existing.lastAt = conversation.lastAt
                 existing.channel = "messenger"
+                existing.lastDirection = conversation.lastDirection ?? existing.lastDirection
+                existing.lastInbound = conversation.lastInbound ?? existing.lastInbound
                 return existing
             }
             return Thread(
@@ -454,8 +465,8 @@ final class InboxStore: ObservableObject {
                 tags: [ThreadTag(title: "Messenger", tone: .service)],
                 assignee: staffName,
                 group: .recent,
-                lastInbound: nil,
-                lastDirection: nil,
+                lastInbound: conversation.lastInbound,
+                lastDirection: conversation.lastDirection,
                 userId: nil,
                 initials: personInitials(conversation.displayLabel),
                 avatar: avatarIndex(for: conversation.displayLabel),
@@ -487,7 +498,7 @@ final class InboxStore: ObservableObject {
             show(cached, for: phone, generation: generation, line: line)
         }
         let history: [Message]
-        if let line, isTwilioSender(line) {
+        if let line, readsTwilioDirectly(line) {
             history = twilioMessages[phone] ?? []
         } else {
             history = try await authorized { try await self.api.messages(phone: phone, line: line, session: $0) }
