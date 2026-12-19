@@ -14,7 +14,7 @@ final class InboxStore: ObservableObject {
             guard selection != oldValue else { return }
             notice = nil
             composerMode = .reply
-            entries = []
+            showCachedTranscript()
         }
     }
     @Published var drafts: [String: String] = [:]
@@ -73,6 +73,7 @@ final class InboxStore: ObservableObject {
         selection = nil
         notice = nil
         bookingOffer = nil
+        restoreCache()
         busy = true
         let generation = inboxGeneration
         Task { await reloadInbox(generation: generation, reuseLineMatches: true) }
@@ -124,19 +125,23 @@ final class InboxStore: ObservableObject {
             session = candidate
             staffName = identity.name
             staffInitials = identity.initials
+            restoreCache()
             apply(conversations)
             await attachMessenger()
             connected = true
             services = (try? await api.services()) ?? []
             if let first = threads.first {
                 selection = first.id
+                showCachedTranscript()
                 try await loadMessages(first.id)
             }
             let generation = inboxGeneration
             await loadLines()
             guard generation == inboxGeneration else { return }
+            restoreCache()
+            persistCache()
             if businessLine != nil {
-                await reloadInbox(generation: generation, reuseLineMatches: false)
+                await reloadInbox(generation: generation, reuseLineMatches: true)
             }
         } catch {
             self.error = (error as? InboxError)?.unauthorized == true
@@ -159,7 +164,7 @@ final class InboxStore: ObservableObject {
 
     func refresh() async {
         guard connected, !sending else { return }
-        await reloadInbox(generation: inboxGeneration, reuseLineMatches: false)
+        await reloadInbox(generation: inboxGeneration, reuseLineMatches: true)
     }
 
     private func reloadInbox(generation: Int, reuseLineMatches: Bool) async {
@@ -181,26 +186,10 @@ final class InboxStore: ObservableObject {
                     threads[index].lastInbound = item.lastInbound
                 }
             } else {
-                var conversations = try await authorized { try await self.api.conversations($0, line: line) }
+                let conversations = try await authorized { try await self.api.conversations($0, line: line) }
                 guard generation == inboxGeneration else { return }
-                var directions: [String: (direction: String, inbound: Date?)] = [:]
-                if let line, let session {
-                    let scoped = try await lineThreads(
-                        conversations, line: line, session: session,
-                        generation: generation, reuseMatches: reuseLineMatches
-                    )
-                    guard generation == inboxGeneration else { return }
-                    conversations = scoped.map(\.conversation)
-                    directions = Dictionary(uniqueKeysWithValues: scoped.map {
-                        ($0.conversation.phoneE164, ($0.lastDirection, $0.lastInbound))
-                    })
-                }
                 apply(conversations)
-                for (phone, detail) in directions {
-                    guard let index = threads.firstIndex(where: { $0.id == phone }) else { continue }
-                    threads[index].lastDirection = detail.direction
-                    threads[index].lastInbound = detail.inbound
-                }
+                mergeCachedDirections(reuseMatches: reuseLineMatches)
             }
             await attachMessenger()
             guard generation == inboxGeneration else { return }
@@ -208,10 +197,12 @@ final class InboxStore: ObservableObject {
                 selection = threads.first?.id
             }
             if let phone = selection {
+                showCachedTranscript()
                 try await loadMessages(phone, generation: generation, line: line)
             } else {
                 entries = []
             }
+            persistCache()
         } catch {
             if generation == inboxGeneration, !Task.isCancelled, !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -219,22 +210,11 @@ final class InboxStore: ObservableObject {
         }
     }
 
-    private struct LineThread: Sendable {
-        var conversation: Conversation
-        var lastDirection: String
-        var lastInbound: Date?
-    }
-
-    private struct LineMatch {
-        var sourceLastAt: Date
-        var thread: LineThread?
-    }
-
-    private var lineMatches: [String: [String: LineMatch]] = [:]
     private var twilioMessages: [String: [Message]] = [:]
 
     func showSelectedThread() async {
         guard connected, let phone = selection else { return }
+        showCachedTranscript()
         try? await loadMessages(phone)
     }
 
@@ -243,81 +223,15 @@ final class InboxStore: ObservableObject {
         return !line.onPhone
     }
 
-    private func lineThreads(
-        _ conversations: [Conversation],
-        line: String,
-        session: StaffSession,
-        generation: Int,
-        reuseMatches: Bool
-    ) async throws -> [LineThread] {
-        let needle = digits(line)
-        var known = reuseMatches ? lineMatches[needle, default: [:]] : [:]
-        var pending: [Conversation] = []
-        var kept: [LineThread] = []
-        for conversation in conversations {
-            if let match = known[conversation.phoneE164], match.sourceLastAt == conversation.lastAt {
-                if let thread = match.thread { kept.append(thread) }
-            } else {
-                pending.append(conversation)
+    func attachments(for messageID: String) async throws -> [ChatAttachment] {
+        if channel == .whatsapp,
+           let businessLine,
+           whatsAppLines.first(where: { digits($0.phone) == digits(businessLine) })?.onPhone == true {
+            return try await authorized { session in
+                try await self.api.whatsAppMedia(messageID: messageID, session: session)
             }
         }
-        if !pending.isEmpty {
-            let api = api
-            var next = 0
-            try await withThrowingTaskGroup(of: (String, Date, LineThread?).self) { group in
-                func schedule() {
-                    guard next < pending.count else { return }
-                    let conversation = pending[next]
-                    next += 1
-                    group.addTask {
-                        let thread = try await InboxStore.lineThread(
-                            needle: needle, line: line, api: api,
-                            session: session, conversation: conversation
-                        )
-                        return (conversation.phoneE164, conversation.lastAt, thread)
-                    }
-                }
-                for _ in 0..<min(6, pending.count) { schedule() }
-                while let (phone, sourceLastAt, thread) = try await group.next() {
-                    if generation != inboxGeneration {
-                        group.cancelAll()
-                        throw CancellationError()
-                    }
-                    known[phone] = LineMatch(sourceLastAt: sourceLastAt, thread: thread)
-                    if let thread { kept.append(thread) }
-                    schedule()
-                }
-            }
-        }
-        guard generation == inboxGeneration else { return [] }
-        lineMatches[needle] = known
-        return kept.sorted { $0.conversation.lastAt > $1.conversation.lastAt }
-    }
-
-    nonisolated private static func lineThread(
-        needle: String,
-        line: String,
-        api: InboxAPI,
-        session: StaffSession,
-        conversation: Conversation
-    ) async throws -> LineThread? {
-        let history = try await api.messages(phone: conversation.phoneE164, line: line, session: session)
-        let scoped = history.filter { message in
-            guard let business = message.businessPhoneE164, !business.isEmpty else { return false }
-            return business.filter(\.isNumber) == needle
-        }
-        guard let latest = scoped.max(by: { $0.createdAt < $1.createdAt }) else { return nil }
-        return LineThread(
-            conversation: Conversation(
-                phoneE164: conversation.phoneE164,
-                displayLabel: conversation.displayLabel,
-                preview: String(latest.body.prefix(120)),
-                lastAt: latest.createdAt,
-                userId: conversation.userId ?? latest.userId
-            ),
-            lastDirection: latest.direction,
-            lastInbound: scoped.last { $0.direction == "inbound" }?.createdAt
-        )
+        return try await TwilioWhatsApp.attachments(for: messageID)
     }
 
     func submit() async {
@@ -569,6 +483,9 @@ final class InboxStore: ObservableObject {
             return
         }
         let line = explicitLine ?? businessLine
+        if let cached = cachedMessages[phone], !cached.isEmpty, selection == phone {
+            show(cached, for: phone, generation: generation, line: line)
+        }
         let history: [Message]
         if let line, isTwilioSender(line) {
             history = twilioMessages[phone] ?? []
@@ -576,22 +493,15 @@ final class InboxStore: ObservableObject {
             history = try await authorized { try await self.api.messages(phone: phone, line: line, session: $0) }
         }
         guard generation == inboxGeneration, selection == phone else { return }
+        cachedMessages[phone] = history
         show(history, for: phone, generation: generation, line: line)
+        persistCache()
     }
 
     private func show(_ history: [Message], for phone: String, generation: Int, line: String?) {
         let scoped = line == nil ? history : history.filter { belongs($0, to: line) }
         let kept = (transcripts[phone] ?? []).filter(\.local)
-        let remote = scoped.map { message in
-            TranscriptEntry(
-                id: message.id,
-                at: message.createdAt,
-                kind: message.direction == "outbound"
-                    ? .outgoing(message.body, .sent)
-                    : .incoming(message.body),
-                local: false
-            )
-        }
+        let remote = scoped.map(transcript(from:))
         transcripts[phone] = (remote + kept).sorted { $0.at < $1.at }
         if !linePinned, let detected = scoped.reversed().compactMap(\.businessPhoneE164).first(where: { !$0.isEmpty }) {
             businessLine = detected
@@ -633,6 +543,8 @@ final class InboxStore: ObservableObject {
                 existing.lastAt = conversation.lastAt
                 existing.userId = conversation.userId ?? existing.userId
                 existing.initials = personInitials(conversation.displayLabel)
+                existing.lastDirection = conversation.lastDirection ?? existing.lastDirection
+                existing.lastInbound = conversation.lastInbound ?? existing.lastInbound
                 return existing
             }
             return Thread(
@@ -644,8 +556,8 @@ final class InboxStore: ObservableObject {
                 tags: [],
                 assignee: staffName,
                 group: .recent,
-                lastInbound: nil,
-                lastDirection: nil,
+                lastInbound: conversation.lastInbound,
+                lastDirection: conversation.lastDirection,
                 userId: conversation.userId,
                 initials: personInitials(conversation.displayLabel),
                 avatar: avatarIndex(for: conversation.displayLabel),
@@ -714,8 +626,95 @@ final class InboxStore: ObservableObject {
         businessLine = nil
         whatsAppLines = []
         linePinned = false
-        lineMatches = [:]
         twilioMessages = [:]
+        cachedMessages = [:]
+    }
+
+    private var cachedMessages: [String: [Message]] = [:]
+
+    private func restoreCache() {
+        let snapshot = InboxCache.load(staff: staffName, line: businessLine)
+        cachedMessages = snapshot.messages
+        transcripts = snapshot.messages.mapValues { history in
+            history.map(transcript(from:))
+        }
+        if threads.isEmpty, !snapshot.threads.isEmpty {
+            threads = snapshot.threads.map { cached in
+                Thread(
+                    phone: cached.phone,
+                    name: cached.name,
+                    preview: cached.preview,
+                    lastAt: cached.lastAt,
+                    unread: 0,
+                    tags: [],
+                    assignee: staffName,
+                    group: .recent,
+                    lastInbound: cached.lastInbound,
+                    lastDirection: cached.lastDirection,
+                    userId: cached.userId,
+                    initials: personInitials(cached.name),
+                    avatar: avatarIndex(for: cached.name),
+                    channel: cached.channel
+                )
+            }.sorted { $0.lastAt > $1.lastAt }
+        } else {
+            mergeCachedDirections(reuseMatches: true)
+        }
+        showCachedTranscript()
+    }
+
+    private func persistCache() {
+        guard connected || !staffName.isEmpty else { return }
+        let snapshot = InboxCache.Snapshot(
+            threads: threads.filter { !$0.isMessenger }.map(InboxCache.CachedThread.init),
+            messages: cachedMessages
+        )
+        InboxCache.save(snapshot, staff: staffName, line: businessLine)
+    }
+
+    private func mergeCachedDirections(reuseMatches: Bool) {
+        guard reuseMatches else { return }
+        let cached = Dictionary(uniqueKeysWithValues: InboxCache.load(staff: staffName, line: businessLine).threads.map {
+            ($0.phone, $0)
+        })
+        for index in threads.indices where !threads[index].isMessenger {
+            guard let row = cached[threads[index].phone] else { continue }
+            if threads[index].lastDirection == nil { threads[index].lastDirection = row.lastDirection }
+            if threads[index].lastInbound == nil { threads[index].lastInbound = row.lastInbound }
+        }
+    }
+
+    private func showCachedTranscript() {
+        guard let phone = selection else {
+            entries = []
+            return
+        }
+        if let history = cachedMessages[phone], !history.isEmpty {
+            transcripts[phone] = history.map(transcript(from:)) + (transcripts[phone] ?? []).filter(\.local)
+        }
+        showTranscript()
+    }
+
+    private func transcript(from message: Message) -> TranscriptEntry {
+        TranscriptEntry(
+            id: message.id,
+            at: message.createdAt,
+            kind: message.mediaCount > 0
+                ? .media(
+                    caption: mediaCaption(message.body),
+                    outbound: message.direction == "outbound",
+                    delivery: message.direction == "outbound" ? .sent : nil
+                )
+                : (message.direction == "outbound"
+                    ? .outgoing(message.body, .sent)
+                    : .incoming(message.body)),
+            local: false
+        )
+    }
+
+    private func mediaCaption(_ body: String) -> String {
+        let placeholders = ["[Media message]", "[Image]", "[Video]", "[Audio]", "[Document]", "[Sticker]"]
+        return placeholders.contains(body) ? "" : body
     }
 
     func syncCoexistence() async {
@@ -729,6 +728,7 @@ final class InboxStore: ObservableObject {
             let line = businessLine
             let conversations = try await authorized { try await self.api.conversations($0, line: line) }
             apply(conversations)
+            persistCache()
         } catch {
             self.error = error.localizedDescription
         }

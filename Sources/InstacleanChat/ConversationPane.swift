@@ -142,6 +142,11 @@ struct ConversationPane: View {
             bubble(body, outbound: false, at: entry.at, delivery: nil)
         case .outgoing(let body, let delivery):
             bubble(body, outbound: true, at: entry.at, delivery: delivery)
+        case .media(let caption, let outbound, let delivery):
+            MediaBubble(
+                messageID: entry.id, caption: caption, outbound: outbound,
+                at: entry.at, delivery: delivery, store: store
+            )
         case .image(let name):
             HStack {
                 imagePlaceholder(name, at: entry.at)

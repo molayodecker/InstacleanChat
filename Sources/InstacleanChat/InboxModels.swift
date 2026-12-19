@@ -116,6 +116,7 @@ struct TranscriptEntry: Identifiable {
     enum Kind {
         case incoming(String)
         case outgoing(String, Delivery)
+        case media(caption: String, outbound: Bool, delivery: Delivery?)
         case image(String)
         case note(String)
         case booking(BookingSummary)

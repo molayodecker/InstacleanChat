@@ -85,7 +85,7 @@ enum TwilioWhatsApp {
                 conversation: Conversation(
                     phoneE164: phone,
                     displayLabel: phone,
-                    preview: String((latest?.body ?? "").prefix(120)),
+                    preview: latest?.listPreview ?? "",
                     lastAt: latest?.createdAt ?? .distantPast,
                     userId: nil
                 ),
@@ -99,7 +99,7 @@ enum TwilioWhatsApp {
         .map { $0 }
     }
 
-    private static func credentials() throws -> (sid: String, token: String) {
+    fileprivate static func credentials() throws -> (sid: String, token: String) {
         let environment = ProcessInfo.processInfo.environment
         let sid = environment["TWILIO_ACCOUNT_SID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let token = environment["TWILIO_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -153,18 +153,21 @@ enum TwilioWhatsApp {
 
     private static func message(from row: [String: Any], line: String) -> Message? {
         guard let sid = row["sid"] as? String, !sid.isEmpty else { return nil }
-        let raw = (row["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let body = (row["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let mediaCount = Int(row["num_media"] as? String ?? "") ?? (row["num_media"] as? Int ?? 0)
-        let body = raw.isEmpty && mediaCount > 0 ? "[Media message]" : raw
-        guard !body.isEmpty else { return nil }
+        guard !body.isEmpty || mediaCount > 0 else { return nil }
         let direction = ((row["direction"] as? String) ?? "").hasPrefix("outbound") ? "outbound" : "inbound"
         let stamp = (row["date_sent"] as? String).flatMap(nonEmpty) ?? (row["date_created"] as? String).flatMap(nonEmpty)
         guard let stamp, let createdAt = sentDate(stamp) else { return nil }
         let business = line.hasPrefix("+") ? line : "+\(line.filter(\.isNumber))"
         return Message(
             id: sid, direction: direction, body: body, createdAt: createdAt,
-            userId: nil, businessPhoneE164: business
+            userId: nil, businessPhoneE164: business, mediaCount: mediaCount
         )
+    }
+
+    static func attachments(for messageSID: String) async throws -> [ChatAttachment] {
+        try await TwilioMediaLoader.shared.attachments(messageSID: messageSID)
     }
 
     private static func whatsAppPhone(_ value: String?) -> String? {
@@ -191,18 +194,21 @@ enum TwilioWhatsApp {
     }
 }
 
-struct Conversation: Decodable, Identifiable, Sendable {
+struct Conversation: Codable, Identifiable, Sendable {
     let phoneE164: String
     let displayLabel: String
     let preview: String
     let lastAt: Date
     let userId: String?
     let channel: String
+    let lastDirection: String?
+    let lastInbound: Date?
     var id: String { channel == "messenger" ? "messenger:\(phoneE164)" : phoneE164 }
 
     init(
         phoneE164: String, displayLabel: String, preview: String, lastAt: Date,
-        userId: String?, channel: String = "whatsapp"
+        userId: String?, channel: String = "whatsapp",
+        lastDirection: String? = nil, lastInbound: Date? = nil
     ) {
         self.phoneE164 = phoneE164
         self.displayLabel = displayLabel
@@ -210,6 +216,8 @@ struct Conversation: Decodable, Identifiable, Sendable {
         self.lastAt = lastAt
         self.userId = userId
         self.channel = channel
+        self.lastDirection = lastDirection
+        self.lastInbound = lastInbound
     }
 
     init(from decoder: Decoder) throws {
@@ -220,21 +228,261 @@ struct Conversation: Decodable, Identifiable, Sendable {
         lastAt = try container.decode(Date.self, forKey: .lastAt)
         userId = try container.decodeIfPresent(String.self, forKey: .userId)
         channel = try container.decodeIfPresent(String.self, forKey: .channel) ?? "whatsapp"
+        lastDirection = try container.decodeIfPresent(String.self, forKey: .lastDirection)
+        lastInbound = try container.decodeIfPresent(Date.self, forKey: .lastInbound)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case phoneE164, displayLabel, preview, lastAt, userId, channel
+        case phoneE164, displayLabel, preview, lastAt, userId, channel, lastDirection, lastInbound
     }
 }
 
-struct Message: Decodable, Identifiable, Sendable {
+struct Message: Codable, Identifiable, Sendable {
     let id: String
     let direction: String
     let body: String
     let createdAt: Date
     let userId: String?
     let businessPhoneE164: String?
+    let mediaCount: Int
     var isOutbound: Bool { direction == "outbound" }
+
+    var listPreview: String {
+        if !body.isEmpty { return String(body.prefix(120)) }
+        if mediaCount > 0 { return "Media" }
+        return ""
+    }
+
+    init(
+        id: String, direction: String, body: String, createdAt: Date,
+        userId: String?, businessPhoneE164: String?, mediaCount: Int = 0
+    ) {
+        self.id = id
+        self.direction = direction
+        self.body = body
+        self.createdAt = createdAt
+        self.userId = userId
+        self.businessPhoneE164 = businessPhoneE164
+        self.mediaCount = mediaCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        direction = try container.decode(String.self, forKey: .direction)
+        body = try container.decode(String.self, forKey: .body)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        userId = try container.decodeIfPresent(String.self, forKey: .userId)
+        businessPhoneE164 = try container.decodeIfPresent(String.self, forKey: .businessPhoneE164)
+        mediaCount = try container.decodeIfPresent(Int.self, forKey: .mediaCount) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, direction, body, createdAt, userId, businessPhoneE164, mediaCount
+    }
+}
+
+struct ChatAttachment: Identifiable, Sendable {
+    enum Kind: Sendable { case image, video, audio, file }
+
+    let sid: String
+    let contentType: String
+    let data: Data
+    var id: String { sid }
+
+    var kind: Kind {
+        let type = contentType.split(separator: ";").first
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+        if type.hasPrefix("image/") { return .image }
+        if type.hasPrefix("video/") { return .video }
+        if type.hasPrefix("audio/") { return .audio }
+        return .file
+    }
+
+    var title: String {
+        switch kind {
+        case .image: return "Photo"
+        case .video: return "Video"
+        case .audio: return "Voice message"
+        case .file: return contentType.lowercased().contains("pdf") ? "PDF" : "Document"
+        }
+    }
+
+    var fileExtension: String {
+        switch contentType.split(separator: ";").first?.lowercased() {
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/png": return "png"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        case "image/heic": return "heic"
+        case "video/mp4": return "mp4"
+        case "video/3gpp": return "3gp"
+        case "audio/mpeg": return "mp3"
+        case "audio/mp4", "audio/aac": return "m4a"
+        case "audio/ogg": return "ogg"
+        case "audio/amr": return "amr"
+        case "application/pdf": return "pdf"
+        default:
+            let subtype = contentType.split(separator: "/").last?.split(separator: ";").first
+            let cleaned = subtype.map { String($0).lowercased() } ?? "bin"
+            return cleaned == "jpeg" ? "jpg" : cleaned
+        }
+    }
+
+    func fileURL() -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InstacleanChatMedia", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("\(sid).\(fileExtension)")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? data.write(to: url, options: .atomic)
+        }
+        return url
+    }
+}
+
+private actor MithrilMediaLoader {
+    static let shared = MithrilMediaLoader()
+    private var cache: [String: [ChatAttachment]] = [:]
+    private var inflight: [String: Task<[ChatAttachment], Error>] = [:]
+
+    func attachments(messageID: String, session: StaffSession) async throws -> [ChatAttachment] {
+        if let cached = cache[messageID] { return cached }
+        if let task = inflight[messageID] { return try await task.value }
+        let task = Task { try await Self.download(messageID: messageID, session: session) }
+        inflight[messageID] = task
+        do {
+            let value = try await task.value
+            cache[messageID] = value
+            inflight[messageID] = nil
+            return value
+        } catch {
+            inflight[messageID] = nil
+            throw error
+        }
+    }
+
+    private static func download(messageID: String, session: StaffSession) async throws -> [ChatAttachment] {
+        let endpoint = InboxAPI.resolvedBaseURL.appending(path: "direct/admin/whatsapp/messages/\(messageID)/media")
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        let client = URLSession(configuration: configuration)
+        defer { client.finishTasksAndInvalidate() }
+        let (data, response) = try await client.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw InboxError.unexpectedResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw InboxError.response(http.statusCode, http.statusCode == 404 ? "media_unavailable" : "request_failed")
+        }
+        guard !data.isEmpty else { return [] }
+        let type = http.value(forHTTPHeaderField: "Content-Type")?
+            .split(separator: ";").first
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        return [
+            ChatAttachment(
+                sid: messageID,
+                contentType: (type?.isEmpty == false ? type! : "application/octet-stream"),
+                data: data
+            )
+        ]
+    }
+}
+
+private actor TwilioMediaLoader {
+    static let shared = TwilioMediaLoader()
+    private var cache: [String: [ChatAttachment]] = [:]
+    private var inflight: [String: Task<[ChatAttachment], Error>] = [:]
+
+    func attachments(messageSID: String) async throws -> [ChatAttachment] {
+        if let cached = cache[messageSID] { return cached }
+        if let task = inflight[messageSID] { return try await task.value }
+        let task = Task { try await Self.download(messageSID: messageSID) }
+        inflight[messageSID] = task
+        do {
+            let value = try await task.value
+            cache[messageSID] = value
+            inflight[messageSID] = nil
+            return value
+        } catch {
+            inflight[messageSID] = nil
+            throw error
+        }
+    }
+
+    private static func download(messageSID: String) async throws -> [ChatAttachment] {
+        let (account, token) = try TwilioWhatsApp.credentials()
+        let listURL = URL(string: "https://api.twilio.com/2010-04-01/Accounts/\(account)/Messages/\(messageSID)/Media.json")!
+        let payload = try await TwilioMediaClient.shared.data(from: listURL, account: account, token: token)
+        guard let json = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let rows = json["media_list"] as? [[String: Any]] else {
+            throw InboxError.unexpectedResponse
+        }
+        var attachments: [ChatAttachment] = []
+        for row in rows {
+            guard let sid = row["sid"] as? String, !sid.isEmpty,
+                  let remote = mediaURL(row["uri"] as? String, account: account, message: messageSID, media: sid) else {
+                continue
+            }
+            let bytes = try await TwilioMediaClient.shared.data(from: remote, account: account, token: token)
+            let type = (row["content_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            attachments.append(ChatAttachment(
+                sid: sid,
+                contentType: (type?.isEmpty == false ? type! : "application/octet-stream"),
+                data: bytes
+            ))
+        }
+        return attachments
+    }
+
+    private static func mediaURL(_ uri: String?, account: String, message: String, media: String) -> URL? {
+        if let uri, uri.hasPrefix("https://") {
+            return URL(string: uri.replacingOccurrences(of: ".json", with: ""))
+        }
+        if let uri, uri.hasPrefix("/") {
+            let path = uri.hasSuffix(".json") ? String(uri.dropLast(5)) : uri
+            return URL(string: "https://api.twilio.com" + path)
+        }
+        return URL(string: "https://api.twilio.com/2010-04-01/Accounts/\(account)/Messages/\(message)/Media/\(media)")
+    }
+}
+
+private final class TwilioMediaClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static let shared = TwilioMediaClient()
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }()
+
+    func data(from url: URL, account: String, token: String) async throws -> Data {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let encoded = Data("\(account):\(token)".utf8).base64EncodedString()
+        request.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw InboxError.response((response as? HTTPURLResponse)?.statusCode ?? 0, "twilio_media_unavailable")
+        }
+        return data
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var next = request
+        if task.originalRequest?.url?.host != request.url?.host {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(next)
+    }
 }
 
 struct MithrilService: Decodable, Identifiable, Hashable {
@@ -579,6 +827,10 @@ struct InboxAPI: Sendable {
             query: query
         )
         return result.messages
+    }
+
+    func whatsAppMedia(messageID: String, session: StaffSession) async throws -> [ChatAttachment] {
+        try await MithrilMediaLoader.shared.attachments(messageID: messageID, session: session)
     }
 
     private func lineQuery(_ line: String?) -> [URLQueryItem] {
