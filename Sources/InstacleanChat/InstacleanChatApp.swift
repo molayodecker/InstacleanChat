@@ -1,4 +1,8 @@
 import AppKit
+#if DEBUG
+import HotReloading
+#endif
+import Inject
 import SwiftUI
 
 @main
@@ -16,6 +20,9 @@ struct InstacleanChatApp: App {
             NSApplication.shared.applicationIconImage = icon
         }
         NSApplication.shared.activate()
+        #if DEBUG
+        _ = HotReloading.stack
+        #endif
         _ = GoogleSignIn.shared
     }
 
@@ -32,6 +39,7 @@ struct InstacleanChatApp: App {
 }
 
 struct InboxRoot: View {
+    @ObserveInjection private var inject
     @StateObject private var store = InboxStore()
     @State private var search = ""
     @FocusState private var searchFocused: Bool
@@ -66,6 +74,7 @@ struct InboxRoot: View {
         } message: {
             Text(store.error ?? "")
         }
+        .enableInjection()
     }
 
     private var inbox: some View {

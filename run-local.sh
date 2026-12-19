@@ -39,6 +39,14 @@ bin_path="$(swift build --configuration debug --show-bin-path)"
 app="$PWD/dist/Instaclean Chat.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin_path/InstacleanChat" "$app/Contents/MacOS/InstacleanChat"
+# HotReloading links @rpath/libSwiftTraceD.dylib. The app's rpath is
+# @loader_path, so the dylib has to sit next to the executable or dyld
+# aborts at launch.
+shopt -s nullglob
+for dylib in "$bin_path"/*.dylib; do
+    install -m 755 "$dylib" "$app/Contents/MacOS/$(basename "$dylib")"
+    codesign --force --sign - "$app/Contents/MacOS/$(basename "$dylib")"
+done
 install -m 644 Info.plist "$app/Contents/Info.plist"
 # Swift's resource bundle is not a signable Mac bundle. Ship the logo as a
 # normal resource so the packaged app can draw it.
@@ -48,7 +56,11 @@ install -m 644 Sources/InstacleanChat/Resources/InstacleanLogo.png "$app/Content
 codesign --force --sign - "$app"
 # Launch Services has to open the bundle. `open --env` keeps variables that a
 # plain exec of the binary does not register well enough for the Google sign-in sheet.
-open_args=()
+open_args=(
+    --env "INJECTION_PROJECT_ROOT=$PWD"
+    --env "INJECTION_STANDALONE=1"
+    --env "INJECTION_DIRECTORIES=$PWD/Sources"
+)
 if [[ -n "${MITHRIL_BASE_URL:-}" ]]; then
     open_args+=(--env "MITHRIL_BASE_URL=$MITHRIL_BASE_URL")
     echo "Mithril host pinned to $MITHRIL_BASE_URL"
@@ -59,5 +71,12 @@ if [[ -n "${TWILIO_ACCOUNT_SID:-}" && -n "${TWILIO_AUTH_TOKEN:-}" ]]; then
     open_args+=(--env "TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID" --env "TWILIO_AUTH_TOKEN=$TWILIO_AUTH_TOKEN")
 else
     echo "Twilio credentials were not found. Loading WhatsApp through Mithril." >&2
+fi
+if [[ -d /Applications/InjectionNext.app ]]; then
+    open -g -a InjectionNext
+elif [[ -d /Applications/InjectionIII.app ]]; then
+    open -g -a InjectionIII
+else
+    echo "Hot reload needs InjectionNext in /Applications: https://github.com/johnno1962/InjectionNext/releases" >&2
 fi
 open "${open_args[@]}" "$app"
