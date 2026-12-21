@@ -304,6 +304,11 @@ struct InboxRoot: View {
     private func detail(_ visible: [Thread]) -> some View {
         if let thread = store.threads.first(where: { $0.id == store.selection }) {
             ConversationPane(thread: thread, store: store)
+        } else if let notice = store.notice {
+            Text(notice)
+                .font(AppFont.meta)
+                .foregroundStyle(Theme.inkMuted)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if store.threads.isEmpty {
             if store.busy {
                 ProgressView()

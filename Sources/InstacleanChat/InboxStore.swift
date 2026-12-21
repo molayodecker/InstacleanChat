@@ -36,6 +36,7 @@ final class InboxStore: ObservableObject {
     @Published private(set) var messengerNote: String?
     private var linePinned = false
     private var inboxGeneration = 0
+    private var phoneSyncClosed = PhoneSyncState.isClosed
 
     private let api = InboxAPI()
     private var session: StaffSession?
@@ -52,7 +53,7 @@ final class InboxStore: ObservableObject {
         return "WhatsApp via Twilio  ·  \(businessLine)"
     }
 
-    var phoneLineAvailable: Bool { whatsAppLines.contains(where: \.onPhone) }
+    var phoneLineAvailable: Bool { whatsAppLines.contains(where: \.onPhone) && !phoneSyncClosed }
 
     var otherLinesWaiting: [(line: WhatsAppLine, attention: LineAttention)] {
         whatsAppLines.compactMap { line in
@@ -836,6 +837,17 @@ final class InboxStore: ObservableObject {
             guard generation == inboxGeneration else { return }
             apply(conversations)
             persistCache()
+        } catch let error as InboxError {
+            guard generation == inboxGeneration else { return }
+            if error.closesPhoneSync {
+                phoneSyncClosed = true
+                PhoneSyncState.close()
+                notice = error.localizedDescription
+            } else if case .response(502, _) = error {
+                notice = "Meta did not accept another phone history import. New messages still arrive."
+            } else {
+                self.error = error.localizedDescription
+            }
         } catch {
             if generation == inboxGeneration { self.error = error.localizedDescription }
         }
