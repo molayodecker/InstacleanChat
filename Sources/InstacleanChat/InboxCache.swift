@@ -20,11 +20,13 @@ enum InboxCache {
     }
 
     static var root: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/InstacleanChat", isDirectory: true)
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return support.appendingPathComponent("InstacleanChat", isDirectory: true)
     }
 
     static func load(staff: String, line: String?) -> Snapshot {
+        migrateLegacyCacheIfNeeded(staff: staff, line: line)
         let url = fileURL(staff: staff, line: line)
         guard let data = try? Data(contentsOf: url) else {
             return Snapshot(threads: [], messages: [:])
@@ -50,6 +52,24 @@ enum InboxCache {
         } catch {
             return
         }
+    }
+
+    private static func migrateLegacyCacheIfNeeded(staff: String, line: String?) {
+        let destination = fileURL(staff: staff, line: line)
+        guard !FileManager.default.fileExists(atPath: destination.path) else { return }
+        let legacyRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/InstacleanChat", isDirectory: true)
+        let staffKey = sanitize(staff.isEmpty ? "staff" : staff)
+        let lineKey = sanitize((line?.isEmpty == false ? line! : "all"))
+        let source = legacyRoot
+            .appendingPathComponent(staffKey, isDirectory: true)
+            .appendingPathComponent("\(lineKey).json")
+        guard FileManager.default.fileExists(atPath: source.path) else { return }
+        try? FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? FileManager.default.copyItem(at: source, to: destination)
     }
 
     private static func fileURL(staff: String, line: String?) -> URL {

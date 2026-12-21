@@ -1,13 +1,14 @@
 import AppKit
 #if DEBUG
 import HotReloading
-#endif
 import Inject
+#endif
 import SwiftUI
 
 @main
 struct InstacleanChatApp: App {
     init() {
+        SentryMonitor.start()
         NSApplication.shared.setActivationPolicy(.regular)
         let image = InstacleanMark.image
         if image.isValid, image.size.width > 1 {
@@ -39,7 +40,9 @@ struct InstacleanChatApp: App {
 }
 
 struct InboxRoot: View {
+    #if DEBUG
     @ObserveInjection private var inject
+    #endif
     @StateObject private var store = InboxStore()
     @State private var search = ""
     @FocusState private var searchFocused: Bool
@@ -74,7 +77,9 @@ struct InboxRoot: View {
         } message: {
             Text(store.error ?? "")
         }
+        #if DEBUG
         .enableInjection()
+        #endif
     }
 
     private var inbox: some View {
@@ -124,6 +129,20 @@ struct InboxRoot: View {
                 if !Task.isCancelled { await store.refresh() }
             }
         }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                if !Task.isCancelled { store.syncAlerts() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openInboxThread)) { note in
+            let threadID = note.object as? String
+            if let line = note.userInfo?["line"] as? String {
+                store.selectLine(line, opening: threadID)
+            } else if let threadID {
+                store.selection = threadID
+            }
+        }
         .onChange(of: store.selection) { _, phone in
             guard phone != nil else { return }
             Task { await store.showSelectedThread() }
@@ -131,32 +150,30 @@ struct InboxRoot: View {
     }
 
     private var titleBar: some View {
-        ZStack {
-            HStack(spacing: 14) {
-                HStack(spacing: 8) {
-                    MarkTile(side: 26, corner: 6)
-                    Text("Instaclean")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Theme.ink)
-                }
-                .padding(.leading, 68)
-                channelSwitcher
-                if store.channel == .whatsapp {
-                    senderPill
-                }
-                Spacer(minLength: 12)
-                HStack(spacing: 8) {
-                    if store.busy { ProgressView().controlSize(.small) }
-                    Button { store.presentTemplates() } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .buttonStyle(IconButtonStyle(side: 32))
-                    .help("New conversation (⌘N)")
-                    accountMenu
-                }
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                MarkTile(side: 26, corner: 6)
+                Text("Instaclean")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
             }
+            .padding(.leading, 68)
+            channelSwitcher
+            if store.channel == .whatsapp {
+                lineSwitcher
+            }
+            Spacer(minLength: 8)
             searchField
-                .frame(maxWidth: 320)
+                .frame(minWidth: 160, maxWidth: 280)
+            HStack(spacing: 8) {
+                if store.busy { ProgressView().controlSize(.small) }
+                Button { store.presentTemplates() } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .buttonStyle(IconButtonStyle(side: 32))
+                .help("New conversation (⌘N)")
+                accountMenu
+            }
         }
         .padding(.horizontal, 12)
         .frame(height: 52)
@@ -184,45 +201,54 @@ struct InboxRoot: View {
         }
     }
 
-    private var senderPill: some View {
-        Menu {
+    private var lineSwitcher: some View {
+        HStack(spacing: 6) {
             ForEach(store.whatsAppLines) { line in
+                let attention = store.attention(for: line.phone)
+                let selected = store.businessLine == line.phone
                 Button {
                     store.selectLine(line.phone)
                 } label: {
-                    if store.businessLine == line.phone {
-                        Label("\(line.name)  ·  \(line.phone)", systemImage: "checkmark")
-                    } else {
-                        Text("\(line.name)  ·  \(line.phone)")
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(attention.needsReply > 0 ? Theme.overdue : Theme.online)
+                            .frame(width: 7, height: 7)
+                        Text(line.shortLabel)
+                        if attention.needsReply > 0 {
+                            Text("\(attention.needsReply)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Theme.overdue, in: Capsule())
+                        }
                     }
                 }
+                .buttonStyle(PillButtonStyle(selected: selected))
+                .help(lineHelp(line, attention: attention))
             }
             if store.phoneLineAvailable {
-                Divider()
-                Button("Sync phone chats") {
+                Button {
                     Task { await store.syncCoexistence() }
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
                 }
+                .buttonStyle(IconButtonStyle(side: 28))
+                .help("Sync phone chats")
             }
-        } label: {
-            HStack(spacing: 7) {
-                Circle().fill(Theme.online).frame(width: 7, height: 7)
-                Text(store.senderLine)
-                    .font(AppFont.meta)
-                    .foregroundStyle(Theme.inkMuted)
-                    .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.inkFaint)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(.white, in: Capsule())
-            .overlay(Capsule().stroke(Theme.border, lineWidth: 1))
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
         .disabled(store.sending)
-        .help("Switch WhatsApp number. Connected to \(store.serverURL.host ?? "Mithril")")
+    }
+
+    private func lineHelp(_ line: WhatsAppLine, attention: LineAttention) -> String {
+        var parts = ["\(line.name) · \(line.phone)"]
+        if attention.needsReply > 0 {
+            parts.append("\(attention.needsReply) need a reply")
+        }
+        if attention.overdue > 0 {
+            parts.append("\(attention.overdue) waiting too long")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var searchField: some View {
@@ -276,7 +302,7 @@ struct InboxRoot: View {
 
     @ViewBuilder
     private func detail(_ visible: [Thread]) -> some View {
-        if let thread = visible.first(where: { $0.id == store.selection }) {
+        if let thread = store.threads.first(where: { $0.id == store.selection }) {
             ConversationPane(thread: thread, store: store)
         } else if store.threads.isEmpty {
             if store.busy {
@@ -307,6 +333,7 @@ struct InboxRoot: View {
                 || thread.phone.contains(query)
                 || thread.preview.localizedCaseInsensitiveContains(query)
                 || thread.tags.contains { $0.title.localizedCaseInsensitiveContains(query) }
+                || thread.effectiveGroup.rawValue.localizedCaseInsensitiveContains(query)
         }
     }
 

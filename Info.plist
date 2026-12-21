@@ -6,16 +6,26 @@
     <string>InstacleanChat</string>
     <key>CFBundleIdentifier</key>
     <string>com.tryinstaclean.chat</string>
+    <key>CFBundleDisplayName</key>
+    <string>Instaclean Chat</string>
     <key>CFBundleName</key>
     <string>Instaclean Chat</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.business</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
+    <key>SentryDSN</key>
+    <string>https://9c5a742dff909cc26b04cc65811411dd@o4510878360731648.ingest.us.sentry.io/4512639979683840</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

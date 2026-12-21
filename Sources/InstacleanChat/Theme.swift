@@ -23,6 +23,9 @@ enum Theme {
     static let selection = Color(hex: 0xE7F5FC)
     static let warnBackground = Color(hex: 0xFEF6CC)
     static let warnInk = Color(hex: 0x6B5600)
+    static let overdue = Color(hex: 0xD64545)
+    static let overdueBackground = Color(hex: 0xFDECEC)
+    static let overdueInk = Color(hex: 0x9B2C2C)
     static let whatsApp = Color(hex: 0x25D366)
     static let previewGround = Color(hex: 0xECE5DD)
     static let previewBubble = Color(hex: 0xD9FDD3)
@@ -246,6 +249,33 @@ private struct IconButtonBody: View {
             )
             .opacity(configuration.isPressed ? 0.85 : 1)
             .onHover { hover = $0 }
+    }
+}
+
+struct PulseFlash: ViewModifier {
+    var active: Bool
+    @State private var dimmed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(active && !reduceMotion && dimmed ? 0.28 : 1)
+            .onAppear { start() }
+            .onChange(of: active) { _, _ in start() }
+    }
+
+    private func start() {
+        dimmed = false
+        guard active, !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+            dimmed = true
+        }
+    }
+}
+
+extension View {
+    func pulseFlash(_ active: Bool) -> some View {
+        modifier(PulseFlash(active: active))
     }
 }
 

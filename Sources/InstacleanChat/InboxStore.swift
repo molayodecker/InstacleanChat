@@ -31,6 +31,7 @@ final class InboxStore: ObservableObject {
     @Published private(set) var bookingOffer: BookingOffer?
     @Published private(set) var businessLine: String?
     @Published private(set) var whatsAppLines: [WhatsAppLine] = []
+    @Published private(set) var lineAttention: [String: LineAttention] = [:]
     @Published private(set) var serverURL = InboxAPI.resolvedBaseURL
     @Published private(set) var messengerNote: String?
     private var linePinned = false
@@ -53,6 +54,18 @@ final class InboxStore: ObservableObject {
 
     var phoneLineAvailable: Bool { whatsAppLines.contains(where: \.onPhone) }
 
+    var otherLinesWaiting: [(line: WhatsAppLine, attention: LineAttention)] {
+        whatsAppLines.compactMap { line in
+            guard line.phone != businessLine else { return nil }
+            guard let attention = lineAttention[line.phone], attention.needsReply > 0 else { return nil }
+            return (line, attention)
+        }
+    }
+
+    func attention(for phone: String) -> LineAttention {
+        lineAttention[phone] ?? LineAttention()
+    }
+
     func selectChannel(_ channel: InboxChannel) {
         guard self.channel != channel else { return }
         self.channel = channel
@@ -61,20 +74,24 @@ final class InboxStore: ObservableObject {
         selection = visible.max { $0.lastAt < $1.lastAt }?.id
     }
 
-    func selectLine(_ phone: String) {
+    func selectLine(_ phone: String, opening threadID: String? = nil) {
         guard !sending else { return }
-        guard whatsAppLines.contains(where: { $0.phone == phone }), businessLine != phone else { return }
+        guard whatsAppLines.contains(where: { $0.phone == phone }) else { return }
+        if businessLine == phone {
+            if let threadID { selection = threadID }
+            return
+        }
         businessLine = phone
         linePinned = true
         inboxGeneration += 1
         transcripts = [:]
-        twilioMessages = [:]
         entries = []
         threads = []
-        selection = nil
+        selection = threadID
         notice = nil
         bookingOffer = nil
         restoreCache()
+        restoreOtherLineAttentionFromCache()
         busy = true
         let generation = inboxGeneration
         Task { await reloadInbox(generation: generation, reuseLineMatches: true) }
@@ -130,6 +147,8 @@ final class InboxStore: ObservableObject {
             apply(conversations)
             await attachMessenger()
             connected = true
+            InboxAlerts.shared.prepare()
+            syncAlerts()
             services = (try? await api.services()) ?? []
             if let first = threads.first {
                 selection = first.id
@@ -140,9 +159,12 @@ final class InboxStore: ObservableObject {
             await loadLines()
             guard generation == inboxGeneration else { return }
             restoreCache()
+            restoreOtherLineAttentionFromCache()
             persistCache()
             if businessLine != nil {
                 await reloadInbox(generation: generation, reuseLineMatches: true)
+            } else {
+                await refreshOtherLines(generation: generation)
             }
         } catch {
             self.error = (error as? InboxError)?.unauthorized == true
@@ -174,24 +196,10 @@ final class InboxStore: ObservableObject {
         busy = true
         defer { if generation == inboxGeneration { busy = false } }
         do {
-            if let line, readsTwilioDirectly(line) {
-                let inbox = try await TwilioWhatsApp.inbox(for: line)
-                guard generation == inboxGeneration else { return }
-                twilioMessages = Dictionary(uniqueKeysWithValues: inbox.map {
-                    ($0.conversation.phoneE164, $0.messages)
-                })
-                apply(inbox.map(\.conversation))
-                for item in inbox {
-                    guard let index = threads.firstIndex(where: { $0.id == item.conversation.phoneE164 }) else { continue }
-                    threads[index].lastDirection = item.lastDirection
-                    threads[index].lastInbound = item.lastInbound
-                }
-            } else {
-                let conversations = try await authorized { try await self.api.conversations($0, line: line) }
-                guard generation == inboxGeneration else { return }
-                apply(conversations)
-                mergeCachedDirections(reuseMatches: reuseLineMatches)
-            }
+            let conversations = try await authorized { try await self.api.conversations($0, line: line) }
+            guard generation == inboxGeneration else { return }
+            apply(conversations)
+            mergeCachedDirections(reuseMatches: reuseLineMatches)
             await attachMessenger()
             guard generation == inboxGeneration else { return }
             if selection == nil || threads.contains(where: { $0.id == selection }) == false {
@@ -205,6 +213,7 @@ final class InboxStore: ObservableObject {
             }
             guard generation == inboxGeneration else { return }
             persistCache()
+            await refreshOtherLines(generation: generation)
         } catch {
             if generation == inboxGeneration, !Task.isCancelled, !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -212,31 +221,16 @@ final class InboxStore: ObservableObject {
         }
     }
 
-    private var twilioMessages: [String: [Message]] = [:]
-
     func showSelectedThread() async {
         guard connected, let phone = selection else { return }
         showCachedTranscript()
         try? await loadMessages(phone)
     }
 
-    private func isTwilioSender(_ phone: String) -> Bool {
-        guard let line = whatsAppLines.first(where: { digits($0.phone) == digits(phone) }) else { return false }
-        return !line.onPhone
-    }
-
-    private func readsTwilioDirectly(_ phone: String) -> Bool {
-        TwilioWhatsApp.isConfigured && isTwilioSender(phone)
-    }
-
     func attachments(for messageID: String) async throws -> [ChatAttachment] {
-        if channel == .whatsapp,
-           !(businessLine.map(readsTwilioDirectly) ?? false) {
-            return try await authorized { session in
-                try await self.api.whatsAppMedia(messageID: messageID, session: session)
-            }
+        try await authorized { session in
+            try await self.api.whatsAppMedia(messageID: messageID, session: session)
         }
-        return try await TwilioWhatsApp.attachments(for: messageID)
     }
 
     func submit() async {
@@ -377,7 +371,7 @@ final class InboxStore: ObservableObject {
             }
             guard generation == inboxGeneration else { return true }
             if !audited {
-                notice = "Twilio accepted the reply. Mithril could not add it to the inbox history."
+                notice = "The reply was sent. Mithril could not add it to the inbox history."
             }
             noteOutbound(phone: phone, preview: body, at: .now)
             if let draft, drafts[phone] == draft { drafts[phone] = "" }
@@ -392,15 +386,7 @@ final class InboxStore: ObservableObject {
         }
         do {
             guard generation == inboxGeneration else { return true }
-            if let line, readsTwilioDirectly(line), selection == phone {
-                var history = twilioMessages[phone] ?? []
-                history.append(Message(
-                    id: UUID().uuidString, direction: "outbound", body: body, createdAt: .now,
-                    userId: nil, businessPhoneE164: line
-                ))
-                twilioMessages[phone] = history
-                try await loadMessages(phone, generation: generation, line: line)
-            } else if selection == phone {
+            if selection == phone {
                 try await loadMessages(phone, generation: generation, line: line)
                 guard generation == inboxGeneration else { return true }
                 let conversations = try await authorized { try await self.api.conversations($0, line: line) }
@@ -409,7 +395,7 @@ final class InboxStore: ObservableObject {
             }
         } catch {
             if generation == inboxGeneration {
-                self.error = "Twilio accepted the reply. The inbox could not refresh."
+                self.error = "The reply was sent. The inbox could not refresh."
             }
         }
         return true
@@ -448,10 +434,12 @@ final class InboxStore: ObservableObject {
             } else {
                 messengerNote = error.localizedDescription
             }
+            syncAlerts()
             return
         } catch {
             guard generation == inboxGeneration else { return }
             messengerNote = error.localizedDescription
+            syncAlerts()
             return
         }
         let previous = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })
@@ -484,6 +472,7 @@ final class InboxStore: ObservableObject {
         }
         let rest = threads.filter { !$0.isMessenger }
         threads = (rest + messenger).sorted { $0.lastAt > $1.lastAt }
+        syncAlerts()
     }
 
     private func isUnconfirmed(_ error: InboxError) -> Bool {
@@ -506,12 +495,7 @@ final class InboxStore: ObservableObject {
         if let cached = cachedMessages[phone], !cached.isEmpty, selection == phone {
             show(cached, for: phone, generation: generation, line: line)
         }
-        let history: [Message]
-        if let line, readsTwilioDirectly(line) {
-            history = twilioMessages[phone] ?? []
-        } else {
-            history = try await authorized { try await self.api.messages(phone: phone, line: line, session: $0) }
-        }
+        let history = try await authorized { try await self.api.messages(phone: phone, line: line, session: $0) }
         guard generation == inboxGeneration, selection == phone else { return }
         cachedMessages[phone] = history
         show(history, for: phone, generation: generation, line: line)
@@ -541,6 +525,7 @@ final class InboxStore: ObservableObject {
             }
         }
         if selection == phone, generation == inboxGeneration { showTranscript() }
+        syncAlerts()
     }
 
     private func belongs(_ message: Message, to line: String?) -> Bool {
@@ -588,6 +573,7 @@ final class InboxStore: ObservableObject {
         if let selection, threads.contains(where: { $0.id == selection }) == false {
             self.selection = threads.first?.id
         }
+        syncAlerts()
     }
 
     private func authorized<T>(_ operation: (StaffSession) async throws -> T) async throws -> T {
@@ -622,6 +608,99 @@ final class InboxStore: ObservableObject {
         threads[index].lastDirection = "outbound"
         threads[index].unread = 0
         if !threads[index].windowClosed { threads[index].group = .waiting }
+        syncAlerts()
+    }
+
+    func syncAlerts() {
+        guard connected else { return }
+        updateCurrentLineAttention()
+        InboxAlerts.shared.sync(
+            selectedLine: businessLine,
+            threads: threads,
+            otherLines: otherLineAlertRows()
+        )
+    }
+
+    private func otherLineAlertRows() -> [(phone: String, label: String, threads: [Thread])] {
+        whatsAppLines.compactMap { line in
+            guard line.phone != businessLine else { return nil }
+            return (line.phone, line.phone, otherLineThreads[line.phone] ?? [])
+        }
+    }
+
+    private func updateCurrentLineAttention() {
+        guard let businessLine else { return }
+        lineAttention[businessLine] = LineAttention(threads: threads)
+    }
+
+    private func restoreOtherLineAttentionFromCache() {
+        for line in whatsAppLines where line.phone != businessLine {
+            let cached = InboxCache.load(staff: staffName, line: line.phone).threads.map { cached in
+                Thread(
+                    phone: cached.phone,
+                    name: cached.name,
+                    preview: cached.preview,
+                    lastAt: cached.lastAt,
+                    unread: 0,
+                    tags: [],
+                    assignee: staffName,
+                    group: .recent,
+                    lastInbound: cached.lastInbound,
+                    lastDirection: cached.lastDirection,
+                    userId: cached.userId,
+                    initials: personInitials(cached.name),
+                    avatar: avatarIndex(for: cached.name),
+                    channel: cached.channel
+                )
+            }
+            otherLineThreads[line.phone] = cached
+            lineAttention[line.phone] = LineAttention(threads: cached)
+        }
+        updateCurrentLineAttention()
+    }
+
+    private func refreshOtherLines(generation: Int) async {
+        guard connected, generation == inboxGeneration else { return }
+        restoreOtherLineAttentionFromCache()
+        for line in whatsAppLines where line.phone != businessLine {
+            do {
+                let conversations = try await authorized { try await self.api.conversations($0, line: line.phone) }
+                guard generation == inboxGeneration else { return }
+                let mapped = conversations.map { conversation in
+                    Thread(
+                        phone: conversation.phoneE164,
+                        name: conversation.displayLabel,
+                        preview: conversation.preview,
+                        lastAt: conversation.lastAt,
+                        unread: 0,
+                        tags: [],
+                        assignee: staffName,
+                        group: .recent,
+                        lastInbound: conversation.lastInbound,
+                        lastDirection: conversation.lastDirection,
+                        userId: conversation.userId,
+                        initials: personInitials(conversation.displayLabel),
+                        avatar: avatarIndex(for: conversation.displayLabel),
+                        channel: conversation.channel
+                    )
+                }
+                otherLineThreads[line.phone] = mapped
+                lineAttention[line.phone] = LineAttention(threads: mapped)
+                let existing = InboxCache.load(staff: staffName, line: line.phone)
+                InboxCache.save(
+                    InboxCache.Snapshot(
+                        threads: mapped.map(InboxCache.CachedThread.init),
+                        messages: existing.messages
+                    ),
+                    staff: staffName,
+                    line: line.phone
+                )
+            } catch {
+                continue
+            }
+        }
+        updateCurrentLineAttention()
+        syncAlerts()
     }
 
     private func clearSession() {
@@ -647,12 +726,15 @@ final class InboxStore: ObservableObject {
         bookingOffer = nil
         businessLine = nil
         whatsAppLines = []
+        lineAttention = [:]
+        otherLineThreads = [:]
         linePinned = false
-        twilioMessages = [:]
         cachedMessages = [:]
+        InboxAlerts.shared.reset()
     }
 
     private var cachedMessages: [String: [Message]] = [:]
+    private var otherLineThreads: [String: [Thread]] = [:]
 
     private func restoreCache() {
         let snapshot = InboxCache.load(staff: staffName, line: businessLine)
@@ -760,16 +842,9 @@ final class InboxStore: ObservableObject {
     }
 
     private func loadLines() async {
-        var lines = (try? await TwilioWhatsApp.lines()) ?? []
+        var lines: [WhatsAppLine] = []
         if let session {
-            let phoneLines = (try? await api.whatsAppLines(session)) ?? []
-            for line in phoneLines {
-                if let index = lines.firstIndex(where: { $0.phone == line.phone }) {
-                    lines[index] = line
-                } else {
-                    lines.append(line)
-                }
-            }
+            lines = (try? await api.whatsAppLines(session)) ?? []
         }
         if let businessLine, !lines.contains(where: { $0.phone == businessLine }) {
             lines.append(WhatsAppLine(name: "This chat", phone: businessLine))
