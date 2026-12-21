@@ -615,6 +615,7 @@ final class InboxStore: ObservableObject {
         guard connected else { return }
         updateCurrentLineAttention()
         InboxAlerts.shared.sync(
+            selectedLine: businessLine,
             threads: threads,
             otherLines: otherLineAlertRows()
         )

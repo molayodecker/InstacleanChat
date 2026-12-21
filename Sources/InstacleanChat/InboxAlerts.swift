@@ -32,30 +32,31 @@ final class InboxAlerts: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
-    func sync(threads: [Thread], otherLines: [(phone: String, label: String, threads: [Thread])] = []) {
+    func sync(selectedLine: String?, threads: [Thread], otherLines: [(phone: String, label: String, threads: [Thread])] = []) {
         let now = Date()
         let pending = threads.filter { $0.needsReply(at: now) }
         let otherPending = otherLines.reduce(0) { $0 + $1.threads.filter { $0.needsReply(at: now) }.count }
         let total = pending.count + otherPending
         NSApplication.shared.dockTile.badgeLabel = total == 0 ? nil : "\(total)"
 
-        let overdue = Set(threads.filter { $0.overdueReply(at: now) }.map(\.id))
-        let closing = Set(threads.filter { $0.windowClosing(at: now) }.map(\.id))
+        let overdue = Set(threads.filter { $0.overdueReply(at: now) }.map { inboundKey($0.id, line: selectedLine) })
+        let closing = Set(threads.filter { $0.windowClosing(at: now) }.map { inboundKey($0.id, line: selectedLine) })
 
+        if let selectedLine { otherLineCounts[selectedLine] = pending.count }
         if !primed {
             primed = true
-            remember(threads, line: nil)
+            remember(threads, line: selectedLine)
             for line in otherLines { remember(line.threads, line: line.phone) }
             overdueIDs = overdue
             closingIDs = closing
-            otherLineCounts = Dictionary(uniqueKeysWithValues: otherLines.map {
-                ($0.phone, $0.threads.filter { thread in thread.needsReply(at: now) }.count)
-            })
+            for line in otherLines {
+                otherLineCounts[line.phone] = line.threads.filter { $0.needsReply(at: now) }.count
+            }
             return
         }
 
         for thread in threads {
-            notifyIfNeeded(thread, line: nil, now: now, overdue: overdue, closing: closing)
+            notifyIfNeeded(thread, line: selectedLine, now: now, overdue: overdue, closing: closing)
         }
         for line in otherLines {
             let count = line.threads.filter { $0.needsReply(at: now) }.count
@@ -72,9 +73,10 @@ final class InboxAlerts: NSObject, UNUserNotificationCenterDelegate {
             for thread in line.threads {
                 notifyIfNeeded(thread, line: line.phone, now: now, overdue: [], closing: [])
             }
+            remember(line.threads, line: line.phone)
         }
 
-        remember(threads, line: nil)
+        remember(threads, line: selectedLine)
         overdueIDs = overdue
         closingIDs = closing
     }
@@ -111,7 +113,7 @@ final class InboxAlerts: NSObject, UNUserNotificationCenterDelegate {
         closing: Set<String>
     ) {
         let key = inboundKey(thread.id, line: line)
-        if thread.needsReply(at: now), let inbound = thread.lastInbound, seenInbound[key] != inbound {
+        if thread.needsReply(at: now), let inbound = thread.lastInbound, seenInbound[key].map({ inbound > $0 }) ?? true {
             let prefix = line.map { "On \($0), " } ?? ""
             notify(
                 id: "reply-\(key)-\(inbound.timeIntervalSince1970)",
@@ -121,23 +123,23 @@ final class InboxAlerts: NSObject, UNUserNotificationCenterDelegate {
                 line: line
             )
         }
-        if line == nil, overdue.contains(thread.id), !overdueIDs.contains(thread.id) {
+        if overdue.contains(key), !overdueIDs.contains(key) {
             notify(
-                id: "overdue-\(thread.id)",
+                id: "overdue-\(key)",
                 title: "\(thread.name) has waited too long",
                 body: thread.waitLabel(at: now) ?? "This chat still needs a reply.",
                 threadID: thread.id,
-                line: nil
+                line: line
             )
         }
-        if line == nil, closing.contains(thread.id), !closingIDs.contains(thread.id) {
+        if closing.contains(key), !closingIDs.contains(key) {
             let remaining = thread.windowRemaining(at: now).map(shortDuration) ?? "soon"
             notify(
-                id: "window-\(thread.id)",
+                id: "window-\(key)",
                 title: "\(thread.name)'s reply window is closing",
                 body: "About \(remaining) left before the 24-hour window closes.",
                 threadID: thread.id,
-                line: nil
+                line: line
             )
         }
     }
@@ -145,7 +147,8 @@ final class InboxAlerts: NSObject, UNUserNotificationCenterDelegate {
     private func remember(_ threads: [Thread], line: String?) {
         for thread in threads {
             if let inbound = thread.lastInbound {
-                seenInbound[inboundKey(thread.id, line: line)] = inbound
+                let key = inboundKey(thread.id, line: line)
+                seenInbound[key] = max(seenInbound[key] ?? inbound, inbound)
             }
         }
     }
