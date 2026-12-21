@@ -4,4 +4,10 @@ dist/
 .env
 .env.*
 *.p8
+*.cer
+*.certSigningRequest
+*.csr
+*.key
+*.provisionprofile
+*.mobileprovision
 secrets/

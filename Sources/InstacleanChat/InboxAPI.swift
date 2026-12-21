@@ -7,197 +7,11 @@ struct WhatsAppLine: Identifiable, Equatable {
     var channel: String = "twilio"
     var id: String { phone }
     var onPhone: Bool { channel == "coexistence" }
-}
 
-enum TwilioWhatsApp {
-    static var isConfigured: Bool {
-        let environment = ProcessInfo.processInfo.environment
-        let sid = environment["TWILIO_ACCOUNT_SID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let token = environment["TWILIO_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return !sid.isEmpty && !token.isEmpty
-    }
-
-    static func lines() async throws -> [WhatsAppLine] {
-        let (sid, token) = try credentials()
-
-        var components = URLComponents(string: "https://messaging.twilio.com/v2/Channels/Senders")!
-        components.queryItems = [
-            URLQueryItem(name: "Channel", value: "whatsapp"),
-            URLQueryItem(name: "PageSize", value: "50")
-        ]
-        var request = URLRequest(url: components.url!, timeoutInterval: 20)
-        let credentials = Data("\(sid):\(token)".utf8).base64EncodedString()
-        request.setValue("Basic \(credentials)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw InboxError.response((response as? HTTPURLResponse)?.statusCode ?? 0, "twilio_unavailable")
-        }
-        return parseLines(data)
-    }
-
-    static func parseLines(_ data: Data) -> [WhatsAppLine] {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rows = json["senders"] as? [[String: Any]] else { return [] }
-        let parsed: [(WhatsAppLine, Bool)] = rows.compactMap { row in
-            guard let sender = row["sender_id"] as? String else { return nil }
-            let phone = sender.replacingOccurrences(of: "whatsapp:", with: "", options: .caseInsensitive)
-            guard phone.hasPrefix("+"), phone.count > 4 else { return nil }
-            let profile = row["profile"] as? [String: Any]
-            let profileName = (profile?["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let friendly = (row["friendly_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = [profileName, friendly].compactMap { value in
-                value?.isEmpty == false ? value : nil
-            }.first ?? phone
-            let online = (row["status"] as? String)?.uppercased() == "ONLINE"
-            return (WhatsAppLine(name: name, phone: phone), online)
-        }
-        let online = parsed.filter(\.1)
-        return (online.isEmpty ? parsed : online)
-            .map(\.0)
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
-
-    struct Thread: Sendable {
-        var conversation: Conversation
-        var messages: [Message]
-        var lastDirection: String
-        var lastInbound: Date?
-    }
-
-    /// Recent WhatsApp traffic for one Twilio sender. Inbound and outbound are separate Twilio queries.
-    static func inbox(for line: String) async throws -> [Thread] {
-        let (sid, token) = try credentials()
-        let address = line.hasPrefix("whatsapp:") ? String(line.dropFirst("whatsapp:".count)) : line
-        async let inbound = listMessages(account: sid, token: token, field: "To", address: address)
-        async let outbound = listMessages(account: sid, token: token, field: "From", address: address)
-        return threads(from: try await inbound + outbound, line: address)
-    }
-
-    static func threads(from rows: [[String: Any]], line: String) -> [Thread] {
-        let lineDigits = line.filter(\.isNumber)
-        var grouped: [String: [Message]] = [:]
-        for row in rows {
-            guard let customer = customerPhone(in: row, lineDigits: lineDigits),
-                  let message = message(from: row, line: line) else { continue }
-            grouped[customer, default: []].append(message)
-        }
-        return grouped.map { phone, messages in
-            let ordered = messages.sorted { $0.createdAt < $1.createdAt }.suffix(500)
-            let history = Array(ordered)
-            let latest = history.last
-            let direction = latest?.direction ?? "inbound"
-            return Thread(
-                conversation: Conversation(
-                    phoneE164: phone,
-                    displayLabel: phone,
-                    preview: latest?.listPreview ?? "",
-                    lastAt: latest?.createdAt ?? .distantPast,
-                    userId: nil
-                ),
-                messages: history,
-                lastDirection: direction,
-                lastInbound: history.last { $0.direction == "inbound" }?.createdAt
-            )
-        }
-        .sorted { $0.conversation.lastAt > $1.conversation.lastAt }
-        .prefix(200)
-        .map { $0 }
-    }
-
-    fileprivate static func credentials() throws -> (sid: String, token: String) {
-        let environment = ProcessInfo.processInfo.environment
-        let sid = environment["TWILIO_ACCOUNT_SID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let token = environment["TWILIO_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !sid.isEmpty, !token.isEmpty else { throw InboxError.response(0, "twilio_not_configured") }
-        return (sid, token)
-    }
-
-    private static func listMessages(account sid: String, token: String, field: String, address: String) async throws -> [[String: Any]] {
-        var components = URLComponents(string: "https://api.twilio.com/2010-04-01/Accounts/\(sid)/Messages.json")!
-        components.queryItems = [
-            URLQueryItem(name: field, value: "whatsapp:\(address)"),
-            URLQueryItem(name: "PageSize", value: "100")
-        ]
-        // Twilio reads a raw plus as a space, which matches no WhatsApp sender.
-        components.percentEncodedQuery = components.percentEncodedQuery?
-            .replacingOccurrences(of: "+", with: "%2B")
-        guard var page = components.url else { throw InboxError.unexpectedResponse }
-        var rows: [[String: Any]] = []
-        for _ in 0..<4 {
-            var request = URLRequest(url: page, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            let encoded = Data("\(sid):\(token)".utf8).base64EncodedString()
-            request.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw InboxError.response((response as? HTTPURLResponse)?.statusCode ?? 0, "twilio_unavailable")
-            }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
-            rows.append(contentsOf: json["messages"] as? [[String: Any]] ?? [])
-            guard let next = json["next_page_uri"] as? String, !next.isEmpty, let url = pageURL(next) else { break }
-            page = url
-        }
-        return rows
-    }
-
-    private static func pageURL(_ next: String) -> URL? {
-        if next.hasPrefix("https://") { return URL(string: next) }
-        if next.hasPrefix("/") { return URL(string: "https://api.twilio.com" + next) }
-        return nil
-    }
-
-    private static func customerPhone(in row: [String: Any], lineDigits: String) -> String? {
-        guard let from = whatsAppPhone(row["from"] as? String),
-              let to = whatsAppPhone(row["to"] as? String) else { return nil }
-        let fromDigits = from.filter(\.isNumber)
-        let toDigits = to.filter(\.isNumber)
-        if fromDigits == lineDigits, toDigits != lineDigits { return to }
-        if toDigits == lineDigits, fromDigits != lineDigits { return from }
-        return nil
-    }
-
-    private static func message(from row: [String: Any], line: String) -> Message? {
-        guard let sid = row["sid"] as? String, !sid.isEmpty else { return nil }
-        let body = (row["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let mediaCount = Int(row["num_media"] as? String ?? "") ?? (row["num_media"] as? Int ?? 0)
-        guard !body.isEmpty || mediaCount > 0 else { return nil }
-        let direction = ((row["direction"] as? String) ?? "").hasPrefix("outbound") ? "outbound" : "inbound"
-        let stamp = (row["date_sent"] as? String).flatMap(nonEmpty) ?? (row["date_created"] as? String).flatMap(nonEmpty)
-        guard let stamp, let createdAt = sentDate(stamp) else { return nil }
-        let business = line.hasPrefix("+") ? line : "+\(line.filter(\.isNumber))"
-        return Message(
-            id: sid, direction: direction, body: body, createdAt: createdAt,
-            userId: nil, businessPhoneE164: business, mediaCount: mediaCount
-        )
-    }
-
-    static func attachments(for messageSID: String) async throws -> [ChatAttachment] {
-        try await TwilioMediaLoader.shared.attachments(messageSID: messageSID)
-    }
-
-    private static func whatsAppPhone(_ value: String?) -> String? {
-        guard let value else { return nil }
-        guard value.lowercased().hasPrefix("whatsapp:") else { return nil }
-        let phone = String(value.dropFirst("whatsapp:".count))
-        guard phone.hasPrefix("+"), phone.count > 4 else { return nil }
-        return phone
-    }
-
-    private static func nonEmpty(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private static func sentDate(_ value: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss Z"
-        if let date = formatter.date(from: value) { return date }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: value)
+    var shortLabel: String {
+        let digits = phone.filter(\.isNumber)
+        if digits.count >= 4 { return String(digits.suffix(4)) }
+        return name.isEmpty ? phone : name
     }
 }
 
@@ -397,101 +211,6 @@ private actor MithrilMediaLoader {
     }
 }
 
-private actor TwilioMediaLoader {
-    static let shared = TwilioMediaLoader()
-    private var cache: [String: [ChatAttachment]] = [:]
-    private var inflight: [String: Task<[ChatAttachment], Error>] = [:]
-
-    func attachments(messageSID: String) async throws -> [ChatAttachment] {
-        if let cached = cache[messageSID] { return cached }
-        if let task = inflight[messageSID] { return try await task.value }
-        let task = Task { try await Self.download(messageSID: messageSID) }
-        inflight[messageSID] = task
-        do {
-            let value = try await task.value
-            cache[messageSID] = value
-            inflight[messageSID] = nil
-            return value
-        } catch {
-            inflight[messageSID] = nil
-            throw error
-        }
-    }
-
-    private static func download(messageSID: String) async throws -> [ChatAttachment] {
-        let (account, token) = try TwilioWhatsApp.credentials()
-        let listURL = URL(string: "https://api.twilio.com/2010-04-01/Accounts/\(account)/Messages/\(messageSID)/Media.json")!
-        let payload = try await TwilioMediaClient.shared.data(from: listURL, account: account, token: token)
-        guard let json = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              let rows = json["media_list"] as? [[String: Any]] else {
-            throw InboxError.unexpectedResponse
-        }
-        var attachments: [ChatAttachment] = []
-        for row in rows {
-            guard let sid = row["sid"] as? String, !sid.isEmpty,
-                  let remote = mediaURL(row["uri"] as? String, account: account, message: messageSID, media: sid) else {
-                continue
-            }
-            let bytes = try await TwilioMediaClient.shared.data(from: remote, account: account, token: token)
-            let type = (row["content_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            attachments.append(ChatAttachment(
-                sid: sid,
-                contentType: (type?.isEmpty == false ? type! : "application/octet-stream"),
-                data: bytes
-            ))
-        }
-        return attachments
-    }
-
-    private static func mediaURL(_ uri: String?, account: String, message: String, media: String) -> URL? {
-        if let uri, uri.hasPrefix("https://") {
-            return URL(string: uri.replacingOccurrences(of: ".json", with: ""))
-        }
-        if let uri, uri.hasPrefix("/") {
-            let path = uri.hasSuffix(".json") ? String(uri.dropLast(5)) : uri
-            return URL(string: "https://api.twilio.com" + path)
-        }
-        return URL(string: "https://api.twilio.com/2010-04-01/Accounts/\(account)/Messages/\(message)/Media/\(media)")
-    }
-}
-
-private final class TwilioMediaClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    static let shared = TwilioMediaClient()
-    private lazy var session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 60
-        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-    }()
-
-    func data(from url: URL, account: String, token: String) async throws -> Data {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        let encoded = Data("\(account):\(token)".utf8).base64EncodedString()
-        request.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw InboxError.response((response as? HTTPURLResponse)?.statusCode ?? 0, "twilio_media_unavailable")
-        }
-        return data
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        var next = request
-        if task.originalRequest?.url?.host != request.url?.host {
-            next.setValue(nil, forHTTPHeaderField: "Authorization")
-        }
-        completionHandler(next)
-    }
-}
-
 struct MithrilService: Decodable, Identifiable, Hashable {
     let id: Int
     let name: String
@@ -584,9 +303,9 @@ enum InboxError: LocalizedError {
         case .response(_, "oauth_not_configured"):
             return "Google sign-in isn’t available on this server."
         case .response(_, "twilio_not_configured"):
-            return "Twilio credentials are not set, so the WhatsApp numbers cannot be loaded."
+            return "The Twilio WhatsApp line is not configured on Mithril."
         case .response(_, "twilio_unavailable"):
-            return "WhatsApp numbers could not be loaded from Twilio."
+            return "Mithril could not reach the Twilio WhatsApp line."
         case .response(_, "cloud_api_not_configured"):
             return "The phone line needs a Meta Cloud API token before Instaclean Chat can send from it."
         case .response(_, "session_window_closed"):
@@ -675,7 +394,11 @@ struct InboxAPI: Sendable {
     private static func chooseReachableBaseURL() async -> URL {
         if let configured = configuredBaseURL() { return configured }
         if await isReachable(productionBaseURL) { return productionBaseURL }
+        #if DEBUG
         return localBaseURL
+        #else
+        return productionBaseURL
+        #endif
     }
 
     private static func isReachable(_ baseURL: URL) async -> Bool {

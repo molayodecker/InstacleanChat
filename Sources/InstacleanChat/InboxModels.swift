@@ -16,10 +16,56 @@ enum InboxChannel: String, CaseIterable, Identifiable {
 
 enum ThreadFilter: String, CaseIterable, Identifiable {
     case all = "All chats"
+    case needsReply = "Needs reply"
+    case waiting = "Waiting on customer"
     case mine = "Mine"
     case unassigned = "Unassigned"
     case windowClosed = "Window closed"
     var id: String { rawValue }
+}
+
+enum ReplyAlert {
+    static let overdueAfter: TimeInterval = 30 * 60
+    static let windowWarning: TimeInterval = 2 * 60 * 60
+}
+
+struct LineAttention: Equatable {
+    var needsReply = 0
+    var overdue = 0
+    var windowClosing = 0
+
+    init() {}
+
+    init(threads: [Thread], now: Date = .now) {
+        for thread in threads where !thread.isMessenger {
+            if thread.needsReply(at: now) { needsReply += 1 }
+            if thread.overdueReply(at: now) { overdue += 1 }
+            if thread.windowClosing(at: now) { windowClosing += 1 }
+        }
+    }
+
+    init(conversations: [Conversation], now: Date = .now) {
+        self.init(threads: conversations.map(Self.thread(from:)), now: now)
+    }
+
+    private static func thread(from conversation: Conversation) -> Thread {
+        Thread(
+            phone: conversation.phoneE164,
+            name: conversation.displayLabel,
+            preview: conversation.preview,
+            lastAt: conversation.lastAt,
+            unread: 0,
+            tags: [],
+            assignee: nil,
+            group: .recent,
+            lastInbound: conversation.lastInbound,
+            lastDirection: conversation.lastDirection,
+            userId: conversation.userId,
+            initials: "IC",
+            avatar: 0,
+            channel: conversation.channel
+        )
+    }
 }
 
 enum ThreadGroup: String, CaseIterable, Identifiable {
@@ -52,7 +98,7 @@ struct ThreadTag: Hashable, Identifiable {
     var title: String
     var tone: Tone
     var id: String { "\(title)-\(tone)" }
-    enum Tone: Hashable { case service, warning, muted }
+    enum Tone: Hashable { case service, warning, muted, overdue }
 }
 
 struct Thread: Identifiable {
@@ -77,24 +123,61 @@ struct Thread: Identifiable {
         inbox == .messenger ? isMessenger : !isMessenger
     }
 
-    var windowClosed: Bool {
+    var windowClosed: Bool { isWindowClosed(at: .now) }
+
+    var windowRemaining: TimeInterval? { windowRemaining(at: .now) }
+
+    var effectiveGroup: ThreadGroup { effectiveGroup(at: .now) }
+
+    var needsReply: Bool { effectiveGroup == .needsReply }
+
+    func isWindowClosed(at now: Date) -> Bool {
         guard let lastInbound else { return group == .windowClosed }
-        return lastInbound.addingTimeInterval(24 * 60 * 60) <= .now
+        return lastInbound.addingTimeInterval(24 * 60 * 60) <= now
     }
 
-    var windowRemaining: TimeInterval? {
+    func windowRemaining(at now: Date) -> TimeInterval? {
         guard let lastInbound else { return nil }
-        let remaining = lastInbound.addingTimeInterval(24 * 60 * 60).timeIntervalSinceNow
+        let remaining = lastInbound.addingTimeInterval(24 * 60 * 60).timeIntervalSince(now)
         return remaining > 0 ? remaining : 0
     }
 
-    var effectiveGroup: ThreadGroup {
-        if windowClosed { return .windowClosed }
+    func effectiveGroup(at now: Date) -> ThreadGroup {
+        if isWindowClosed(at: now) { return .windowClosed }
         switch lastDirection {
         case "outbound": return .waiting
         case "inbound": return .needsReply
         default: return group
         }
+    }
+
+    func needsReply(at now: Date) -> Bool {
+        effectiveGroup(at: now) == .needsReply
+    }
+
+    func replyWait(at now: Date) -> TimeInterval? {
+        guard needsReply(at: now) else { return nil }
+        return now.timeIntervalSince(lastInbound ?? lastAt)
+    }
+
+    func overdueReply(at now: Date) -> Bool {
+        guard let wait = replyWait(at: now) else { return false }
+        return wait >= ReplyAlert.overdueAfter
+    }
+
+    func windowClosing(at now: Date) -> Bool {
+        guard let remaining = windowRemaining(at: now), remaining > 0 else { return false }
+        return remaining <= ReplyAlert.windowWarning
+    }
+
+    func waitLabel(at now: Date) -> String? {
+        guard let wait = replyWait(at: now) else { return nil }
+        return "Waiting \(shortDuration(wait))"
+    }
+
+    func windowLabel(at now: Date) -> String? {
+        guard windowClosing(at: now), let remaining = windowRemaining(at: now) else { return nil }
+        return "\(shortDuration(remaining)) left"
     }
 
     var rowTags: [ThreadTag] {
@@ -180,6 +263,10 @@ func matches(_ thread: Thread, filter: ThreadFilter, staffName: String) -> Bool 
     switch filter {
     case .all:
         return true
+    case .needsReply:
+        return thread.effectiveGroup == .needsReply
+    case .waiting:
+        return thread.effectiveGroup == .waiting
     case .mine:
         return thread.assignee == staffName && !thread.windowClosed
     case .unassigned:
@@ -187,6 +274,17 @@ func matches(_ thread: Thread, filter: ThreadFilter, staffName: String) -> Bool 
     case .windowClosed:
         return thread.windowClosed
     }
+}
+
+func shortDuration(_ interval: TimeInterval) -> String {
+    let seconds = max(0, Int(interval.rounded()))
+    if seconds < 60 { return "\(max(1, seconds))s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "\(minutes)m" }
+    let hours = minutes / 60
+    let leftover = minutes % 60
+    if leftover == 0 { return "\(hours)h" }
+    return "\(hours)h \(leftover)m"
 }
 
 func groupedThreads(_ threads: [Thread]) -> [(ThreadGroup, [Thread])] {

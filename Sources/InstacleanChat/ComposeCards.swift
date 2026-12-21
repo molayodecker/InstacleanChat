@@ -62,7 +62,7 @@ struct FollowUpCard: View {
             HStack {
                 Text(windowClosed
                      ? "Utility template · a reply from them opens a new 24-hour window."
-                     : "Sent through Mithril on the Twilio WhatsApp line.")
+                     : "Sent through Mithril.")
                     .font(AppFont.meta)
                     .foregroundStyle(Theme.inkMuted)
                 Spacer()

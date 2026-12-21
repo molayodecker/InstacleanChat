@@ -102,6 +102,7 @@ struct MediaBubble: View {
             return
         } catch {
             guard !Task.isCancelled else { return }
+            SentryMonitor.capture(error, operation: "media.load")
             phase = .failed
         }
     }
@@ -158,7 +159,7 @@ private struct AttachmentView: View {
     @ViewBuilder
     private var videoBody: some View {
         if let player {
-            VideoPlayer(player: player)
+            ChatVideoPlayer(player: player)
                 .frame(width: 280, height: 200)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .accessibilityLabel("Video")
@@ -208,5 +209,30 @@ private struct AttachmentView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(attachment.title)
+    }
+}
+
+/// AppKit player. SwiftUI `VideoPlayer` aborts on this Mac because `_AVKit_SwiftUI`
+/// cannot resolve `AVPlayerView` unless AVKit is loaded through a real class reference.
+private struct ChatVideoPlayer: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.videoGravity = .resizeAspect
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
+        nsView.player?.pause()
+        nsView.player = nil
     }
 }

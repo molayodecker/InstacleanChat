@@ -460,6 +460,7 @@ struct WindowChip: View {
             .padding(.horizontal, 10)
             .frame(height: 28)
             .background(background, in: Capsule())
+            .pulseFlash(!closed && (remaining ?? .infinity) <= ReplyAlert.windowWarning)
         }
     }
 
