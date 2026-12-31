@@ -115,6 +115,8 @@ struct InboxRoot: View {
             shortcut("k") { searchFocused = true }
             shortcut("n") { store.presentTemplates() }
             shortcut("b") { store.presentBooking() }
+            shortcut("u") { Task { await store.summarizeSelected() } }
+            shortcut("d") { Task { await store.draftReplySelected() } }
             shortcut("i") { store.showInspector.toggle() }
             Button("Toggle list") {
                 withAnimation(.snappy) { store.listCollapsed.toggle() }

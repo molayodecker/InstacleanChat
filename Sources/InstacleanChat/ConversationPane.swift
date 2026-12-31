@@ -8,6 +8,10 @@ struct ConversationPane: View {
         VStack(spacing: 0) {
             header
             Divider().overlay(Theme.border)
+            if let summary = store.chatSummary {
+                summaryCard(summary)
+                Divider().overlay(Theme.border)
+            }
             transcript
             if !thread.windowClosed {
                 quickReplies
@@ -51,6 +55,32 @@ struct ConversationPane: View {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 WindowChip(thread: thread, now: context.date)
             }
+            Button {
+                Task { await store.summarizeSelected() }
+            } label: {
+                if store.summarizing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("Summarize", systemImage: "text.alignleft")
+                }
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .disabled(store.summarizing)
+            .help("Summarize this chat (⌘U)")
+            if !thread.windowClosed {
+                Button {
+                    Task { await store.draftReplySelected() }
+                } label: {
+                    if store.draftingReply {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Draft reply", systemImage: "text.badge.plus")
+                    }
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .disabled(store.draftingReply || store.summarizing)
+                .help("Draft a reply from the FAQ (⌘D)")
+            }
             if !thread.isMessenger {
                 Button { store.presentBooking() } label: {
                     Label("Book", systemImage: "calendar")
@@ -68,6 +98,34 @@ struct ConversationPane: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(Theme.canvas)
+    }
+
+    private func summaryCard(_ summary: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "text.alignleft")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.brandBlue)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Summary")
+                    .font(AppFont.controlStrong)
+                    .foregroundStyle(Theme.ink)
+                Text(summary)
+                    .font(AppFont.body)
+                    .foregroundStyle(Theme.ink)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button { store.dismissSummary() } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(IconButtonStyle(side: 24))
+            .help("Dismiss summary")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Theme.selection)
     }
 
     private var assigneeMenu: some View {
@@ -587,6 +645,7 @@ struct InspectorPanel: View {
                     detailRow("Address", store.latestBooking?.address ?? "Not on file")
                     detailRow("Access notes", "Not on file")
                 }
+                aiSettings
             }
             Spacer()
         }
@@ -600,5 +659,43 @@ struct InspectorPanel: View {
             Text(title).font(AppFont.meta).foregroundStyle(Theme.inkFaint)
             Text(value).font(AppFont.control).foregroundStyle(Theme.ink).textSelection(.enabled)
         }
+    }
+
+    private var aiSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("AI replies")
+                .font(AppFont.group)
+                .tracking(0.66)
+                .textCase(.uppercase)
+                .foregroundStyle(Theme.inkFaint)
+            ForEach($store.aiLines) { $line in
+                Toggle(aiLineLabel(line), isOn: $line.enabled)
+                    .font(AppFont.control)
+                    .toggleStyle(.switch)
+            }
+            Text("The AI collects job details and does not quote a price. If a cleaning request waits 30 minutes, it sends quotify.instacleanafrica.com.")
+                .font(AppFont.meta)
+                .foregroundStyle(Theme.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Training notes")
+                .font(AppFont.meta)
+                .foregroundStyle(Theme.inkFaint)
+            TextEditor(text: $store.aiTrainingNotes)
+                .font(AppFont.control)
+                .frame(minHeight: 90)
+                .padding(6)
+                .background(Theme.subtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Button(store.savingAiSettings ? "Saving…" : "Save AI settings") {
+                Task { await store.saveAiSettings() }
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .disabled(store.savingAiSettings)
+        }
+    }
+
+    private func aiLineLabel(_ line: InboxAPI.AiLineSetting) -> String {
+        let name = line.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if name.isEmpty { return line.phone }
+        return "\(name)  ·  \(line.phone)"
     }
 }
