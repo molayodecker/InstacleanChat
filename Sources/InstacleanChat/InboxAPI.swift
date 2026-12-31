@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -346,17 +347,19 @@ enum InboxError: LocalizedError {
 }
 
 enum PhoneSyncState {
-    private static var fileURL: URL {
-        InboxCache.root.appendingPathComponent("phone-sync-closed")
+    private static func fileURL(for backend: URL) -> URL {
+        let key = SHA256.hash(data: Data(backend.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return InboxCache.root.appendingPathComponent("phone-sync-closed-\(key)")
     }
 
-    static var isClosed: Bool {
-        FileManager.default.fileExists(atPath: fileURL.path)
+    static func isClosed(for backend: URL) -> Bool {
+        FileManager.default.fileExists(atPath: fileURL(for: backend).path)
     }
 
-    static func close() {
+    static func close(for backend: URL) {
         try? FileManager.default.createDirectory(at: InboxCache.root, withIntermediateDirectories: true)
-        try? Data().write(to: fileURL, options: .atomic)
+        try? Data().write(to: fileURL(for: backend), options: .atomic)
     }
 }
 
