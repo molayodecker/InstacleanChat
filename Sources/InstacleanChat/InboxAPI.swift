@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -312,6 +313,10 @@ enum InboxError: LocalizedError {
             return "Reply from the phone. Instaclean Chat can send on this number only within 24 hours of the customer’s last message."
         case .response(_, "cloud_api_rejected"):
             return "WhatsApp did not accept the message from the phone number."
+        case .response(_, "sync_already_requested"):
+            return "Phone chats were already imported. New messages still arrive."
+        case .response(_, "sync_window_closed"):
+            return "Phone history can only be imported within a day of connecting the number. New messages still arrive."
         case .response(_, "messenger_not_configured"):
             return "Messenger needs a Facebook Page token before Instaclean Chat can send a reply."
         case .response(_, "messenger_window_closed"):
@@ -337,6 +342,32 @@ enum InboxError: LocalizedError {
     var unauthorized: Bool {
         if case .response(401, _) = self { return true }
         return false
+    }
+
+    var closesPhoneSync: Bool {
+        switch self {
+        case .response(_, "sync_already_requested"), .response(_, "sync_window_closed"):
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+enum PhoneSyncState {
+    private static func fileURL(for backend: URL) -> URL {
+        let key = SHA256.hash(data: Data(backend.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return InboxCache.root.appendingPathComponent("phone-sync-closed-\(key)")
+    }
+
+    static func isClosed(for backend: URL) -> Bool {
+        FileManager.default.fileExists(atPath: fileURL(for: backend).path)
+    }
+
+    static func close(for backend: URL) {
+        try? FileManager.default.createDirectory(at: InboxCache.root, withIntermediateDirectories: true)
+        try? Data().write(to: fileURL(for: backend), options: .atomic)
     }
 }
 

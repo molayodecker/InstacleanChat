@@ -43,6 +43,7 @@ final class InboxStore: ObservableObject {
     @Published private(set) var messengerNote: String?
     private var linePinned = false
     private var inboxGeneration = 0
+    @Published private var phoneSyncClosed = false
 
     private let api = InboxAPI()
     private var session: StaffSession?
@@ -59,7 +60,7 @@ final class InboxStore: ObservableObject {
         return "WhatsApp via Twilio  ·  \(businessLine)"
     }
 
-    var phoneLineAvailable: Bool { whatsAppLines.contains(where: \.onPhone) }
+    var phoneLineAvailable: Bool { whatsAppLines.contains(where: \.onPhone) && !phoneSyncClosed }
 
     var otherLinesWaiting: [(line: WhatsAppLine, attention: LineAttention)] {
         whatsAppLines.compactMap { line in
@@ -113,6 +114,7 @@ final class InboxStore: ObservableObject {
 
     func prepareConnection() async {
         serverURL = await api.prepare()
+        phoneSyncClosed = PhoneSyncState.isClosed(for: serverURL)
     }
 
     func signIn(login: String, password: String) async {
@@ -139,6 +141,7 @@ final class InboxStore: ObservableObject {
         defer { busy = false }
         do {
             serverURL = await api.prepare()
+            phoneSyncClosed = PhoneSyncState.isClosed(for: serverURL)
             let candidate = try await request()
             let conversations: [Conversation]
             do {
@@ -930,8 +933,26 @@ final class InboxStore: ObservableObject {
         defer { if generation == inboxGeneration { busy = false } }
         do {
             try await authorized { try await self.api.syncCoexistence($0) }
+        } catch let error as InboxError {
             guard generation == inboxGeneration else { return }
-            notice = "Phone chats are syncing. Refresh in a moment to see them."
+            if error.closesPhoneSync {
+                phoneSyncClosed = true
+                PhoneSyncState.close(for: serverURL)
+                notice = error.localizedDescription
+            } else if case .response(502, _) = error {
+                notice = "Meta did not accept another phone history import. New messages still arrive."
+            } else {
+                self.error = error.localizedDescription
+            }
+            return
+        } catch {
+            if generation == inboxGeneration { self.error = error.localizedDescription }
+            return
+        }
+
+        guard generation == inboxGeneration else { return }
+        notice = "Phone chats are syncing. Refresh in a moment to see them."
+        do {
             let conversations = try await authorized { try await self.api.conversations($0, line: line) }
             guard generation == inboxGeneration else { return }
             apply(conversations)
