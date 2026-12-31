@@ -9,17 +9,10 @@ final class InboxStore: ObservableObject {
     @Published private(set) var sending = false
     @Published var error: String?
     @Published var notice: String?
-    @Published private(set) var chatSummary: String?
-    @Published private(set) var summarizing = false
-    @Published private(set) var draftingReply = false
-    @Published var aiLines: [InboxAPI.AiLineSetting] = []
-    @Published var aiTrainingNotes = ""
-    @Published private(set) var savingAiSettings = false
     @Published var selection: String? {
         didSet {
             guard selection != oldValue else { return }
             notice = nil
-            chatSummary = nil
             composerMode = .reply
             showCachedTranscript()
         }
@@ -157,7 +150,6 @@ final class InboxStore: ObservableObject {
             InboxAlerts.shared.prepare()
             syncAlerts()
             services = (try? await api.services()) ?? []
-            await loadAiSettings()
             if let first = threads.first {
                 selection = first.id
                 showCachedTranscript()
@@ -233,96 +225,6 @@ final class InboxStore: ObservableObject {
         guard connected, let phone = selection else { return }
         showCachedTranscript()
         try? await loadMessages(phone)
-    }
-
-    func summarizeSelected() async {
-        guard connected, let thread = selectedThread, !summarizing else { return }
-        summarizing = true
-        notice = nil
-        defer { summarizing = false }
-        let threadID = thread.id
-        do {
-            let summary: String
-            if thread.isMessenger {
-                summary = try await authorized {
-                    try await self.api.summarizeMessenger(psid: thread.phone, session: $0)
-                }
-            } else {
-                let line = businessLine
-                summary = try await authorized {
-                    try await self.api.summarizeWhatsApp(phone: thread.phone, line: line, session: $0)
-                }
-            }
-            guard selection == threadID else { return }
-            chatSummary = summary
-        } catch {
-            guard selection == threadID else { return }
-            notice = error.localizedDescription
-        }
-    }
-
-    func dismissSummary() {
-        chatSummary = nil
-    }
-
-    func loadAiSettings() async {
-        do {
-            let settings = try await authorized { try await self.api.aiSettings($0) }
-            aiLines = settings.lines
-            aiTrainingNotes = settings.trainingNotes
-        } catch {
-            notice = error.localizedDescription
-        }
-    }
-
-    func saveAiSettings() async {
-        guard connected, !savingAiSettings else { return }
-        savingAiSettings = true
-        defer { savingAiSettings = false }
-        do {
-            let settings = try await authorized {
-                try await self.api.saveAiSettings(
-                    InboxAPI.AiSettings(trainingNotes: self.aiTrainingNotes, lines: self.aiLines),
-                    session: $0
-                )
-            }
-            aiLines = settings.lines
-            aiTrainingNotes = settings.trainingNotes
-            let on = settings.lines.filter(\.enabled).map { $0.phone }
-            notice = on.isEmpty
-                ? "AI replies are off for every WhatsApp number."
-                : "AI replies are on for \(on.joined(separator: ", "))."
-        } catch {
-            notice = error.localizedDescription
-        }
-    }
-
-    func draftReplySelected() async {
-        guard connected, let thread = selectedThread, !draftingReply, !thread.windowClosed else { return }
-        draftingReply = true
-        notice = nil
-        defer { draftingReply = false }
-        let threadID = thread.id
-        do {
-            let reply: String
-            if thread.isMessenger {
-                reply = try await authorized {
-                    try await self.api.draftMessengerReply(psid: thread.phone, session: $0)
-                }
-            } else {
-                let line = businessLine
-                reply = try await authorized {
-                    try await self.api.draftWhatsAppReply(phone: thread.phone, line: line, session: $0)
-                }
-            }
-            guard selection == threadID else { return }
-            composerMode = .reply
-            drafts[threadID] = reply
-            notice = "Draft ready. Edit it, then send."
-        } catch {
-            guard selection == threadID else { return }
-            notice = error.localizedDescription
-        }
     }
 
     func attachments(for messageID: String) async throws -> [ChatAttachment] {
@@ -818,8 +720,6 @@ final class InboxStore: ObservableObject {
         showBooking = false
         showInspector = false
         composerMode = .reply
-        aiLines = []
-        aiTrainingNotes = ""
         staffName = ""
         staffInitials = "IC"
         services = []
@@ -950,24 +850,11 @@ final class InboxStore: ObservableObject {
             lines.append(WhatsAppLine(name: "This chat", phone: businessLine))
         }
         whatsAppLines = lines
-        mergeAiLines(from: lines)
         if !linePinned, lines.contains(where: { $0.phone == businessLine }) == false {
             businessLine = lines.first?.phone
         }
         if lines.isEmpty {
             notice = "WhatsApp numbers could not be loaded."
-        }
-    }
-
-    private func mergeAiLines(from lines: [WhatsAppLine]) {
-        let enabled = Dictionary(uniqueKeysWithValues: aiLines.map { ($0.phone, $0.enabled) })
-        aiLines = lines.map { line in
-            InboxAPI.AiLineSetting(
-                phone: line.phone,
-                name: line.name,
-                channel: line.channel,
-                enabled: enabled[line.phone] ?? false
-            )
         }
     }
 

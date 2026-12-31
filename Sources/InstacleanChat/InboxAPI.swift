@@ -318,14 +318,6 @@ enum InboxError: LocalizedError {
             return "Reply from the Facebook Page. Instaclean Chat can send a Messenger reply only within 24 hours of the customer’s last message."
         case .response(_, "messenger_rejected"):
             return "Messenger did not accept the reply."
-        case .response(_, "empty_chat"):
-            return "This chat has no messages to use yet."
-        case .response(_, "openai_not_configured"):
-            return "AI replies need an OpenAI key on Mithril."
-        case .response(_, "summary_unavailable"):
-            return "The summary could not be written. Try again."
-        case .response(_, "reply_unavailable"):
-            return "The draft reply could not be written. Try again."
         case .response(_, "email_taken"):
             return "This Google email already has an Instaclean account. Sign in with phone or email."
         case .response(let status, let reason):
@@ -352,23 +344,6 @@ struct InboxAPI: Sendable {
     private struct Services: Decodable { let services: [MithrilService] }
     private struct Failure: Decodable { let error: String }
     private struct Acknowledgement: Decodable { let ok: Bool; let auditRecorded: Bool? }
-    private struct SummaryResponse: Decodable { let summary: String }
-    private struct SummaryBody: Encodable {
-        let phoneE164: String
-        let businessPhoneE164: String?
-    }
-    private struct DraftReplyResponse: Decodable { let reply: String }
-    struct AiLineSetting: Codable, Equatable, Identifiable {
-        var phone: String
-        var name: String?
-        var channel: String?
-        var enabled: Bool
-        var id: String { phone }
-    }
-    struct AiSettings: Codable, Equatable {
-        var trainingNotes: String
-        var lines: [AiLineSetting]
-    }
     private struct CustomerBody: Encodable { let phoneE164: String; let name: String }
     private struct OfferBody: Encodable {
         let customerUserId: String
@@ -593,60 +568,6 @@ struct InboxAPI: Sendable {
         return [URLQueryItem(name: "business", value: line)]
     }
 
-    func summarizeWhatsApp(phone: String, line: String?, session: StaffSession) async throws -> String {
-        let result: SummaryResponse = try await request(
-            "direct/admin/whatsapp/summary", session: session,
-            body: SummaryBody(phoneE164: phone, businessPhoneE164: line),
-            timeout: 25
-        )
-        let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !summary.isEmpty else { throw InboxError.unexpectedResponse }
-        return summary
-    }
-
-    func summarizeMessenger(psid: String, session: StaffSession) async throws -> String {
-        let result: SummaryResponse = try await request(
-            "direct/admin/messenger/summary", session: session,
-            body: ["psid": psid],
-            timeout: 25
-        )
-        let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !summary.isEmpty else { throw InboxError.unexpectedResponse }
-        return summary
-    }
-
-    func draftWhatsAppReply(phone: String, line: String?, session: StaffSession) async throws -> String {
-        let result: DraftReplyResponse = try await request(
-            "direct/admin/whatsapp/draft-reply", session: session,
-            body: SummaryBody(phoneE164: phone, businessPhoneE164: line),
-            timeout: 25
-        )
-        let reply = result.reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !reply.isEmpty else { throw InboxError.unexpectedResponse }
-        return reply
-    }
-
-    func aiSettings(_ session: StaffSession) async throws -> AiSettings {
-        try await request("direct/admin/whatsapp/ai-settings", session: session)
-    }
-
-    func saveAiSettings(_ settings: AiSettings, session: StaffSession) async throws -> AiSettings {
-        try await request(
-            "direct/admin/whatsapp/ai-settings", session: session, body: settings
-        )
-    }
-
-    func draftMessengerReply(psid: String, session: StaffSession) async throws -> String {
-        let result: DraftReplyResponse = try await request(
-            "direct/admin/messenger/draft-reply", session: session,
-            body: ["psid": psid],
-            timeout: 25
-        )
-        let reply = result.reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !reply.isEmpty else { throw InboxError.unexpectedResponse }
-        return reply
-    }
-
     func send(phone: String, body: String, from line: String?, session: StaffSession) async throws -> Bool {
         var payload = ["phoneE164": phone, "body": body]
         if let line, !line.isEmpty { payload["businessPhoneE164"] = line }
@@ -692,8 +613,7 @@ struct InboxAPI: Sendable {
 
     private func request<T: Decodable>(
         _ path: String, session: StaffSession? = nil,
-        query: [URLQueryItem] = [], body: (any Encodable)? = nil,
-        timeout: TimeInterval = 20
+        query: [URLQueryItem] = [], body: (any Encodable)? = nil
     ) async throws -> T {
         let endpoint = activeBaseURL.appending(path: path)
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
@@ -704,7 +624,7 @@ struct InboxAPI: Sendable {
                 .replacingOccurrences(of: "+", with: "%2B")
         }
         var request = URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: timeout)
+                                 timeoutInterval: 20)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let session {
             request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
